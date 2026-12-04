@@ -17,10 +17,21 @@ BANNED_KEYWORDS = {
 KNOWN_PPL_BUILTINS = {
     "RGB", "RECT_P", "RECT", "LINE_P", "LINE", "ARC_P", "ARC",
     "PIXON_P", "PIXON", "TEXTOUT_P", "TEXTOUT", "BLIT_P", "BLIT",
-    "DIMGROB_P", "DIMGROB", "RANDINT", "SIZE", "TYPE", "STRING",
+    "DIMGROB_P", "DIMGROB", "RANDINT", "RANDOM", "SIZE", "TYPE", "STRING",
     "CONCAT", "IFTE", "MIN", "MAX", "WAIT", "GETKEY", "MOUSE",
-    "MSGBOX", "INPUT", "CHOOSE", "PRINT", "EXPR", "MID", "LEFT",
-    "RIGHT", "POS", "MEMBER", "FILLPOLY_P", "INVERT_P", "DRAWMENU"
+    "MSGBOX", "INPUT", "CHOOSE", "PRINT", "EXPR", "CAS", "MID", "LEFT",
+    "RIGHT", "POS", "INSTRING", "MEMBER", "CHAR", "ASC", "DIM",
+    "FILLPOLY_P", "INVERT_P", "DRAWMENU", "STARTAPP", "STARTVIEW",
+    "ROUND", "TRUNCATE", "FLOOR", "CEILING", "IP", "FP", "ABS", "SIGN",
+    "SQRT", "EXP", "LN", "LOG", "ALOG", "EXPM1", "LNP1",
+    "SIN", "COS", "TAN", "ASIN", "ACOS", "ATAN", "SINH", "COSH", "TANH",
+    "COMB", "PERM", "FACTORIAL", "BINOMIAL", "BINOMIAL_CDF", "BINOMIAL_ICDF",
+    "POISSON", "POISSON_CDF", "POISSON_ICDF",
+    "NORMALD", "NORMALD_CDF", "NORMALD_ICDF", "UTPN",
+    "STUDENT", "STUDENT_CDF", "STUDENT_ICDF",
+    "CHISQUARE", "CHISQUARE_CDF", "CHISQUARE_ICDF",
+    "FISHER", "FISHER_CDF", "FISHER_ICDF",
+    "MAKEMAT", "MAKELIST", "SORT", "REVERSE", "SUM", "MEAN", "STDDEV", "VARIANCE",
 }
 
 KEYWORDS = {
@@ -52,23 +63,66 @@ def validate_ppl(source_code):
                     f"Line {line_num}: [non-ascii] Non-ASCII character {ch!r} (U+{ord(ch):04X}) found"
                 )
 
-    # Strip comments and replace string literals with placeholders
+    # Strip comments (outside string literals) and create placeholder-masked lines.
+    def _strip_line_comment(raw: str) -> str:
+        in_str = False
+        i = 0
+        while i < len(raw) - 1:
+            if raw[i] == '"':
+                in_str = not in_str
+            elif not in_str and raw[i : i + 2] == "//":
+                return raw[:i]
+            i += 1
+        return raw
+
+    has_cas_namespace = bool(re.search(r'\bCAS\.', source_code))
     clean_lines = []
+    str_masked_lines = []
     for line in lines:
-        c_idx = line.find("//")
-        if c_idx != -1:
-            line = line[:c_idx]
-        line = re.sub(r'"[^"]*"', '""', line)
-        clean_lines.append(line)
+        no_comment = _strip_line_comment(line)
+        clean_lines.append(re.sub(r'"[^"]*"', '""', no_comment))
+        str_masked_lines.append(re.sub(r'"[^"]*"', '"__STR__"', no_comment))
 
     in_func = False
     seen_code_in_func = False
     current_locals = set()
 
-    for line_num, line in enumerate(clean_lines, 1):
+    for line_num, (line, str_line) in enumerate(zip(clean_lines, str_masked_lines), 1):
         stripped = line.strip()
+        str_stripped = str_line.strip()
         if not stripped:
             continue
+
+        # 0. Firmware 2.4.2 CAS & String Runtime Checks
+        if re.search(r'"__STR__"\s*(?:!=|<>)|(?:!=|<>)\s*"__STR__"', str_stripped):
+            errors.append(
+                f"Line {line_num}: [string-neq] '!=' / '<>' fails on strings in HP PPL (Error: Bad argument type); use NOT(a == b)."
+            )
+
+        str_cmp = r'(?:[A-Za-z_]\w*\s*(?:==|=)\s*"__STR__"|"__STR__"\s*(?:==|=)\s*[A-Za-z_]\w*)'
+        if re.search(rf'{str_cmp}\s+(?:AND|OR|XOR)\b|\b(?:AND|OR|XOR)\s+{str_cmp}', str_stripped, re.I):
+            errors.append(
+                f"Line {line_num}: [unparenthesized-string-logic] Wrap string '==' in parentheses before AND/OR/XOR (AND/OR bind tighter than ==)."
+            )
+
+        if re.search(r'\bAPPROX\s*\(', str_stripped, re.I):
+            errors.append(
+                f"Line {line_num}: [approx-typo] APPROX() is not a Home function (parses as A*P*P*R*O*X*); use CAS.evalf(...)."
+            )
+
+        for m_cas in re.finditer(r'(?<!\.)\bCAS\s*\(([^)]+)\)', str_stripped):
+            arg = m_cas.group(1).strip()
+            if arg != '"__STR__"':
+                errors.append(
+                    f"Line {line_num}: [cas-literal-only] CAS(s) only accepts a string literal; use EXPR(\"CAS(\" + CHAR(34) + s + CHAR(34) + \")\") for variables."
+                )
+
+        if has_cas_namespace:
+            for m_ex in re.finditer(r'(?<!\.)\bEXPR\s*\(([^)]+)\)', str_stripped, re.I):
+                if "CHAR(34)" not in str_stripped.upper():
+                    warnings.append(
+                        f"Line {line_num}: [cas-expr-home] EXPR() uses Home syntax and rejects lowercase CAS x/y/t; prefer ParseCAS via EXPR(\"CAS(\" + CHAR(34) + s + CHAR(34) + \")\")."
+                    )
 
         # 1. Check banned keywords (ELSEIF, ENDIF, etc.)
         words = re.findall(r'\b[A-Za-z_][A-Za-z0-9_]*\b', stripped)
@@ -174,8 +228,10 @@ def validate_ppl(source_code):
                         f"Line {line_num}: [textout-font] TEXTOUT_P font is 0; HP PPL fonts are 1 (small), 2 (normal), 3 (large)"
                     )
 
-        # 8. Check unknown function/list calls
-        for m_call in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', stripped):
+        # 8. Check unknown function/list calls (ignore CAS.<fn>(...) namespace invocations)
+        for m_call in re.finditer(r'(?<![A-Za-z0-9_])\b([A-Za-z_]\w*)\s*\(', stripped):
+            if m_call.start() >= 4 and stripped[m_call.start() - 4 : m_call.start()].upper() == "CAS.":
+                continue
             cname = m_call.group(1)
             cu = cname.upper()
             if (cu not in KNOWN_PPL_BUILTINS
@@ -258,9 +314,9 @@ TOKEN_SPEC = re.compile(r"""
   | (?P<COMMENT> //[^\n]* )
   | (?P<STR>     "(?:""|\\.|[^"\n])*" )
   | (?P<HEX>     \#[0-9A-Fa-f]+h\b )
-  | (?P<NUM>     \d+(?:\.\d+)?(?:[eE][+-]?\d+)? )
   | (?P<OP2>     :=|==|<>|!=|<=|>=|\.\. )
-  | (?P<OP1>     [+\-*/^=<>,;:()\[\]{}] )
+  | (?P<NUM>     (?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)? )
+  | (?P<OP1>     [+\-*/^=<>,;:()\[\]{}.] )
   | (?P<WORD>    [A-Za-z_]\w* )
 """, re.VERBOSE)
 
@@ -515,14 +571,20 @@ class Parser(object):
 
     def _postfix(self):
         e = self._atom()
-        while self.match('('):
-            args = []
-            if not self.at(')'):
-                args.append(self.expr())
-                while self.match(','):
+        while True:
+            if self.match('('):
+                args = []
+                if not self.at(')'):
                     args.append(self.expr())
-            self.take(')')
-            e = ('call', e, args)
+                    while self.match(','):
+                        args.append(self.expr())
+                self.take(')')
+                e = ('call', e, args)
+            elif self.match('.'):
+                member = self.take('ID').val
+                e = ('attr', e, member)
+            else:
+                break
         return e
 
     def _atom(self):
@@ -545,6 +607,14 @@ class Parser(object):
                     items.append(self.expr())
             self.take('}')
             return ('seq', items)
+        if self.match('['):
+            rows = []
+            if not self.at(']'):
+                rows.append(self.expr())
+                while self.match(','):
+                    rows.append(self.expr())
+            self.take(']')
+            return ('mat', rows)
         raise PPLError(f'{self.filename}:{t.line}: unexpected token {t.val!r} in expression')
 
 
@@ -833,10 +903,11 @@ def verify_ast_and_runtime(source_code, filename):
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
-        print("Usage: python3 test_ppl_syntax.py <file.txt>")
+        print("Usage: python test_ppl_syntax.py <file.ppl>")
         sys.exit(1)
 
-    with open(sys.argv[1], "r", encoding="utf-8") as f:
+    target_path = sys.argv[1]
+    with open(target_path, "r", encoding="utf-8") as f:
         src = f.read()
 
     errs, warns = validate_ppl(src)
@@ -849,10 +920,18 @@ if __name__ == "__main__":
         sys.exit(1)
 
     try:
-        n_funcs, n_globs, n_io = verify_ast_and_runtime(src, sys.argv[1])
+        funcs, globs = Parser(lex(src), target_path).program()
+        if "LOOGYPOKER" in funcs:
+            n_funcs, n_globs, n_io = verify_ast_and_runtime(src, target_path)
+            extra = f", and {n_io} G1/G0 graphics calls"
+        else:
+            n_funcs, n_globs = len(funcs), len(globs)
+            extra = ""
     except PPLError as e:
-        print(f"AST / RUNTIME VERIFICATION FAILED: {e}")
+        print(f"AST VERIFICATION FAILED: {e}")
         sys.exit(1)
 
-    print(f"LINT & AST INTERPRETER PASS (0 errors, {len(warns)} warnings): {sys.argv[1]}")
-    print(f"  Parsed & executed {n_funcs} PPL functions, {n_globs} globals, and {n_io} G1/G0 graphics calls with 0 errors!")
+    for w in warns:
+        print("  WARN:", w)
+    print(f"LINT & AST PASS (0 errors, {len(warns)} warnings): {target_path}")
+    print(f"  Parsed {n_funcs} PPL functions, {n_globs} globals{extra} cleanly!")

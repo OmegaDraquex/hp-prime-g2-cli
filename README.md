@@ -32,6 +32,29 @@ Built by reverse-engineering USBPcap captures between **HP Connectivity Kit 2.4.
 
 ---
 
+## Zero-to-Testing Quickstart (Fresh Clone / AI Agents)
+
+A fresh clone includes [AGENTS.md](AGENTS.md), the repo skill [.agents/skills/hp-prime-ppl-dev/SKILL.md](.agents/skills/hp-prime-ppl-dev/SKILL.md), a one-step Windows bootstrap script, the static PPL linter, and a headless emulator driver for **HP Prime Virtual Calculator (`HPPrime.exe`)**:
+
+```powershell
+git clone https://github.com/OmegaDraquex/hp-prime-g2-cli.git
+cd hp-prime-g2-cli
+
+# 1. Bootstrap .venv, install hpprime[emu] + HP Prime Virtual Calculator (winget), and run tests
+.\scripts\setup_env.ps1
+
+# 2. Static lint + AST check any .ppl program
+.\.venv\Scripts\python.exe tools\test_ppl_syntax.py examples\clitest.ppl
+
+# 3. Fresh-load, Check compile, and live-test inside HPPrime.exe
+.\.venv\Scripts\python.exe tools\emu_driver.py load examples\clitest.ppl --name CLITEST --fresh --out _emu_out
+.\.venv\Scripts\python.exe tools\emu_driver.py run CLITEST --out _emu_out
+```
+
+*(Pass `.\scripts\setup_env.ps1 -SkipEmulator` in headless/CI environments where the GUI emulator is not needed.)*
+
+---
+
 ## Installation
 
 ```powershell
@@ -39,10 +62,10 @@ Built by reverse-engineering USBPcap captures between **HP Connectivity Kit 2.4.
 git clone https://github.com/OmegaDraquex/hp-prime-g2-cli.git
 cd hp-prime-g2-cli
 
-# Create a virtual environment and install hpprime in editable mode
+# Create a virtual environment and install hpprime (include [emu] for tools/emu_driver.py)
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m pip install -e ".[emu]"
 ```
 
 After installation, the CLI entrypoint is available at `.\.venv\Scripts\hpprime.exe` (or `hpprime` when `.venv` is activated).
@@ -159,8 +182,13 @@ with HPPrimeG2() as calc:
 | [docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md](docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md) | HP Prime hardware, keyboard, apps, and functions guide |
 | [docs/HP_Prime_User_Guide_EN.pdf](docs/HP_Prime_User_Guide_EN.pdf) | Official HP Prime User Guide (English PDF) |
 | [tools/decode_pcap.py](tools/decode_pcap.py) | Standalone USBPcap HID interrupt parser and `zlib` inspector |
-| [tools/test_ppl_syntax.py](tools/test_ppl_syntax.py) | HP Prime G2 static PPL linter, parser, and AST interpreter |
+| [tools/emu_driver.py](tools/emu_driver.py) | Headless Windows `HPPrime.exe` automation CLI (`load`, `check`, `run`, `eval`, auto-`Info` capture) |
+| [tools/test_ppl_syntax.py](tools/test_ppl_syntax.py) | HP Prime G2 static PPL linter, CAS runtime rule checker, and AST parser |
+| [scripts/setup_env.ps1](scripts/setup_env.ps1) | Zero-to-ready Windows bootstrap (`.venv`, `hpprime[emu]`, `HP.PrimeVirtualCalculator`, tests) |
+| [AGENTS.md](AGENTS.md) | Always-on agent rules for PPL authoring, CAS constraints, and emulator testing |
+| [.agents/skills/hp-prime-ppl-dev/SKILL.md](.agents/skills/hp-prime-ppl-dev/SKILL.md) | Step-by-step agent skill for developing, emulating, and flashing PPL programs |
 | [tests/test_protocol_offline.py](tests/test_protocol_offline.py) | Offline protocol, chunking, compression, and wire-vector regression tests |
+| [tests/test_ppl_syntax_regression.py](tests/test_ppl_syntax_regression.py) | Regression tests for all PPL/CAS linter rules, AST parser, and `emu_driver` helpers |
 | [examples/clitest.ppl](examples/clitest.ppl) | Minimal PPL test program |
 | [examples/clitest_big.ppl](examples/clitest_big.ppl) | Multi-chunk / `zlib` test program |
 

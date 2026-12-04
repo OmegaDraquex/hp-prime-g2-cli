@@ -13,5 +13,5 @@ captures/*.pcapng
 # Third-party downloaded installers
 installers/
 
-# Local agent workspace config
-.agents/
+# Temporary emulator captures
+_emu_out/

@@ -12,6 +12,11 @@ dependencies = [
     "click>=8.1",
 ]
 
+[project.optional-dependencies]
+emu = [
+    "pillow>=10.0",
+]
+
 [project.scripts]
 hpprime = "hpprime.cli:main"
 

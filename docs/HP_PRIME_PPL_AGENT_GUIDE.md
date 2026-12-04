@@ -122,6 +122,33 @@ The HP Prime G2 PPL compiler is notoriously unforgiving. The compiler will rejec
 * If you paste full source code that already contains helper functions and `EXPORT PROGNAME()`, you will end up with duplicate headers or misplaced `EXPORT` statements, triggering a syntax error.
 * **Instruction for users**: Always select all and delete the auto-generated template before pasting!
 
+### Rule 11: Parse Dynamic CAS Formulas With `ParseCAS` (Never Bare Home `EXPR` or `CAS(var)`)
+* Home `EXPR(str)` evaluates strings using Home variables and **throws `Error: Syntax Error`** on lowercase CAS variables (`x`, `y`, `t`), while `CAS(var)` requires a string literal at compile time.
+* Wrap string concatenation through `CHAR(34)` and assign the parsed expression to a `LOCAL` before calling `CAS.int`, `CAS.subst`, or `CAS.fsolve`:
+  ```ppl
+  ParseCAS(s)
+  BEGIN
+    RETURN EXPR("CAS(" + CHAR(34) + s + CHAR(34) + ")");
+  END;
+  ```
+* Always map `"inf"` / `"+inf"` / `"-inf"` bounds explicitly to `CAS.infinity` / `-CAS.infinity`, and guard `"inf"` before `MIN`, `MAX`, or numeric `<=` comparisons.
+
+### Rule 12: String Inequality Uses `NOT(a == b)` and Parenthesized `AND` / `OR`
+* `!=` and `<>` fail on strings in HP Prime firmware 2.4.2 (`Error: Bad argument type`). Always compare strings with `NOT(a == b)`.
+* `AND` / `OR` bind tighter than `==` in HP PPL (`"0" == "-inf" AND "x" == "inf"` throws `Error: Bad argument type`). Always parenthesize string comparisons:
+  ```ppl
+  IF (s == "inf") OR (s == "+inf") THEN ...
+  IF NOT(loStr == "-inf") AND NOT(hiStr == "inf") THEN ...
+  ```
+
+### Rule 13: Wrap CAS Outputs in `CAS.evalf(...)` Before `ROUND`, `SQRT`, or Comparisons
+* `ROUND(x, 6)`, `SQRT(x)`, `ABS(x)`, and numeric `<` / `<=` stay unevaluated or fail on exact CAS rationals (`3/5`, `1/25`).
+* `APPROX(...)` is NOT a valid Home function (it parses as `A*P*P*R*O*X*`).
+* Always convert via `CAS.evalf(...)` first (`ROUND(CAS.evalf(val), 6)`, `SQRT(CAS.evalf(vx))`), which works safely on both Home floats and exact CAS rationals.
+
+### Rule 14: Pass an Interior Float Guess `x0` to `CAS.fsolve`
+* `CAS.fsolve(expr, CAS.x, x0)` expects a scalar initial guess inside the support (e.g., `(CAS.evalf(aExpr) + CAS.evalf(bExpr)) / 2` or `CAS.evalf(aExpr) + 1`), avoiding interval range syntax (`CAS.x = a..b`) and endpoint zeros where derivatives vanish.
+
 ---
 
 ## 3. Launching Programs from the Calculator Home Screen
@@ -425,21 +452,36 @@ END;
 
 Before delivering any PPL code to the user, run the test toolchain in the workspace:
 
-```bash
-# 1. Parse, lint, and AST-execute the PPL program with simulated touch events
-python3 test_ppl_syntax.py LOOGYPOKER.txt
+```powershell
+# 1. Static lint & full recursive-descent AST validation on any .ppl file
+.\.venv\Scripts\python.exe tools\test_ppl_syntax.py path\to\MYPROG.ppl
 
-# 2. Test procedural evaluation algorithms against reference implementations
-python3 test_ppl_eval.py
-
-# 3. Test mathematical game logic, random shuffle, and probabilities
-python3 test_game_logic.py
+# 2. Run the full offline & PPL syntax regression test suite
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
 ### What [test_ppl_syntax.py](../tools/test_ppl_syntax.py) Validates:
-1. Rejects any square-bracket indexing `L[i]`.
-2. Flags missing semicolons on `END;`.
-3. Verifies `LOCAL` variables are declared strictly at the top of `BEGIN` ($\le 8$ per statement).
-4. Forbids `ELSEIF` and invalid keywords.
-5. Catches direct function call indexing `F()(i)`.
-6. Parses the complete code into an AST and executes every function, verifying memory assignments, double-buffered graphics calls, and touch loops without calculator access.
+1. Rejects any square-bracket indexing `L[i]`, missing `END;` semicolons, `ELSEIF`/`ELIF`, `LOCAL` after executable statements or `> 8` vars/line, direct call indexing `F()(i)`, single-`=` assignments, and non-ASCII characters.
+2. Enforces firmware 2.4.2 runtime rules (`[string-neq]`, `[unparenthesized-string-logic]`, `[approx-typo]`, `[cas-literal-only]`, `[cas-expr-home]`).
+3. Recognizes `CAS.*` namespace calls and standard PPL math/stats built-ins cleanly, and parses the full program AST via `Parser(lex(src)).program()` (plus `LOOGYPOKER` gameplay simulation when present).
+
+---
+
+## 10. Agentic Virtual Calculator (`HPPrime.exe`) Testing Workflow
+
+Static checks alone cannot verify CAS evaluation or firmware runtime behavior. Always test against the real emulator via [tools/emu_driver.py](../tools/emu_driver.py):
+
+1. **Install on Windows:** `.\scripts\setup_env.ps1` (installs `HP.PrimeVirtualCalculator` via `winget`, creates `.venv`, installs `pillow`).
+2. **Fresh load & compile check:**
+   ```powershell
+   .\.venv\Scripts\python.exe tools\emu_driver.py load path\to\MYPROG.ppl --name MYPROG --fresh --out _emu_out
+   ```
+   - On `Syntax Error`, `emu_driver.py` presses `Esc` automatically so `check_error_line.png` shows the cursor on the exact failing line. Repeat `Check -> Esc -> fix -> reload` until `check.png` shows `No errors in the program`.
+3. **Live execution & runtime error diagnosis:**
+   ```powershell
+   .\.venv\Scripts\python.exe tools\emu_driver.py run MYPROG --menus 4,1 --confirm-input --wait 5.0 --out _emu_out
+   ```
+   - On runtime errors, `emu_driver.py` clicks `[Info]` (`(505, 597)`) and saves `run_error_info.png` showing the exact failing statement.
+4. **Key UI automation invariants handled automatically by `emu_driver.py`:**
+   - Repositions `HPPrime.exe` to `(100, 0)` so bottom keys (`Shift`, `1`) are never clipped off 1080p/1440p screens.
+   - Wakes cleanly without clicking `F1` (avoids accidentally clicking `Edit`), verifies cyan `↑S` before clicking `1 (Program)`, checks `(300, 285)` highlight before `Run` (avoiding double-tap opening Editor), navigates `CHOOSE` via `Down` + `OK`, and dismisses `WAIT(0)` with `Esc`.
