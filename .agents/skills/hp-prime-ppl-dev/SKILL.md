@@ -23,12 +23,13 @@ This creates `.venv`, installs `hpprime` and `pillow`, installs `HP.PrimeVirtual
 ## 2. Write Compliant PPL Code
 
 Follow all rules in [AGENTS.md](../../../AGENTS.md) and [docs/HP_PRIME_PPL_AGENT_GUIDE.md](../../../docs/HP_PRIME_PPL_AGENT_GUIDE.md), especially:
-- 1-based `L(i)` indexing, `:=` assignment, no `ELSEIF`, `END;`, `LOCAL` at top of `BEGIN` (`<= 6` vars/line), pure ASCII.
-- Use `ParseCAS(s)` (`EXPR("CAS(" + CHAR(34) + s + CHAR(34) + ")")`) for CAS strings, `NOT(a == b)` for string inequality, parenthesized `(a == "x") OR (b == "y")`, and `CAS.evalf(...)` before `ROUND`/`SQRT`/`MIN`/`MAX`.
+- 1-based `L(i)` indexing, `:=` assignment, no `ELSEIF`, `END;`, `LOCAL` at top of `BEGIN` (`<= 6-8` vars/line, `<= 32` total/function), no `IFERR`, no leading `_`, `WAIT(0.15)` before first `PRINT` after `CHOOSE`, pure ASCII.
+- Use `ParseCAS(s)` (`EXPR("CAS(" + CHAR(34) + s + CHAR(34) + ")")`) for dynamic CAS formulas; **never pass `STRING(casObj)` back into `ParseCAS(...)`** (keep CAS objects native with `CAS.simplify`, `CAS.subst`, `CAS.diff`, `CAS.exp2trig`).
+- Use `NOT(a == b)` for string inequality, parenthesized `(a == "x") OR (b == "y")`, `CAS.evalf(...)` before `ROUND`/`SQRT`/`MIN`/`MAX`, and fold `-infinity` integration bounds onto `+infinity` via `subst(f, v, -v)` (`0..+infinity` for `(-inf, +inf)`).
 
 ## 3. Static Lint & Wire Encoding Check
 
-Run the static linter and AST parser on your `.ppl` file before touching the emulator:
+Always use `.\.venv\Scripts\python.exe` (it provides both `hid` and `pillow`):
 
 ```powershell
 .\.venv\Scripts\python.exe tools\test_ppl_syntax.py path\to\MYPROG.ppl
@@ -41,25 +42,32 @@ Fix any errors or warnings until `test_ppl_syntax.py` reports `0 errors, 0 warni
 
 Use [tools/emu_driver.py](../../../tools/emu_driver.py) to test against real HP Prime firmware (`HPPrime.exe`) headlessly (DPI-aware `PrintWindow` captures, no foreground focus needed):
 
-1. **Fresh load + compile check (`Check`):**
+1. **Fast load + compile check (`Check`):**
    ```powershell
    .\.venv\Scripts\python.exe tools\emu_driver.py load path\to\MYPROG.ppl --name MYPROG --fresh --out _emu_out
    ```
-   - `emu_driver.py` deletes any stale `MYPROG.hpprgm`, creates a fresh `MYPROG`, clears the default stub (`Shift+Clear -> OK`), streams compacted non-comment lines via `WM_CHAR`, and clicks `Check`.
-   - If `Check` shows `Syntax Error`, `emu_driver.py` automatically presses `Esc` (which jumps the cursor to the exact offending line) and saves `check_error_line.png` so you can inspect the exact line and fix it.
+   - `emu_driver.py` deletes any stale `MYPROG.hpprgm`, clears the editor stub (`Shift+Clear -> OK`), loads compacted non-comment lines in **~1s via Qt `Edit -> Paste`** (saving/restoring your Windows clipboard cleanly, with automatic `WM_CHAR` streaming fallback or `--no-paste` override), and clicks `Check`.
+   - If `Check` shows `Syntax Error`, `emu_driver.py` automatically presses `Esc` (which jumps the cursor to the exact failing line) and saves `check_error_line.png` so you can inspect and fix it.
    - Re-run until `check.png` shows `No errors in the program`.
 
 2. **Live execution & runtime error capture:**
    ```powershell
    .\.venv\Scripts\python.exe tools\emu_driver.py run MYPROG --menus 4,1 --confirm-input --wait 5.0 --out _emu_out
    ```
-   - `emu_driver.py` opens `Program Catalog`, checks whether `MYPROG` is already highlighted before tapping `Run` (avoiding the double-tap-opens-Editor bug), navigates `CHOOSE` menus via `Down` arrow + `OK`, and captures Terminal screenshots.
-   - If a runtime error dialog appears, pass `--capture-info` (or inspect `run_error_info.png` captured when `Info (505, 597)` is clicked) to see the exact failing PPL statement.
+   - `emu_driver.py` opens `Program Catalog`, checks whether `MYPROG` is already highlighted before tapping `Run` (avoiding the double-tap-opens-Editor bug), selects `CHOOSE` rows `1..9` via direct digit keys (with `Down` + `OK` fallback for `>= 10`), and captures Terminal screenshots.
+   - On runtime error dialogs, `emu_driver.py` automatically clicks `Info (505, 597)` and saves `run_error_info.png` showing the exact failing statement (pass `--no-capture-info` to skip).
 
-3. **Quick Home-screen CAS/PPL expression probe:**
-   ```powershell
-   .\.venv\Scripts\python.exe tools\emu_driver.py eval "CAS.int(CAS(\"12*x^2*(1-x)\"),CAS.x,0,1)" --out _emu_out
-   ```
+3. **Fast Testing Strategy & Batch Home CAS Probes:**
+   - Validate pure CAS/math expressions in `<5s` via Home-screen `eval` batches or a small companion PPL test script, reserving multi-step GUI driving strictly for `CHOOSE`/`INPUT`/`MSGBOX` UX smoke tests:
+     ```powershell
+     .\.venv\Scripts\python.exe tools\emu_driver.py eval "CAS.int(CAS(\"12*x^2*(1-x)\"),CAS.x,0,1)" --out _emu_out\home_eval.png
+     ```
+     *(Passing a directory like `--out _emu_out` also resolves cleanly to `_emu_out\home_eval.png`.)*
+   - When scripting custom `INPUT` / `CHOOSE` flows with `HPPrimeEmulator`:
+     - Use `launch_program_from_home()` so the driver waits past the ~50ms Home history scroll before sending keys to `CHOOSE`.
+     - Format negative numbers via `edit_field_num()` (`0-x` prefix so HP Prime never converts leading `'-'` into `Ans-`).
+     - Remember **1-field** `INPUT` dialogs submit immediately on `edit_field_*`'s own `OK`, whereas **multi-field** `INPUT` dialogs advance to the next field and need one final `confirm_dialog()`.
+     - Exit modules cleanly via `exit_module_to_home()`.
 
 4. Remove temporary `_emu_out/` screenshots when finished.
 

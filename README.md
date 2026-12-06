@@ -46,12 +46,15 @@ cd hp-prime-g2-cli
 # 2. Static lint + AST check any .ppl program
 .\.venv\Scripts\python.exe tools\test_ppl_syntax.py examples\clitest.ppl
 
-# 3. Fresh-load, Check compile, and live-test inside HPPrime.exe
+# 3. Fast clipboard-paste load (~1s), Check compile, and live-test inside HPPrime.exe
 .\.venv\Scripts\python.exe tools\emu_driver.py load examples\clitest.ppl --name CLITEST --fresh --out _emu_out
 .\.venv\Scripts\python.exe tools\emu_driver.py run CLITEST --out _emu_out
+
+# 4. Fast Home-screen CAS/PPL probe (<5s)
+.\.venv\Scripts\python.exe tools\emu_driver.py eval "CAS.int(CAS(\"12*x^2*(1-x)\"),CAS.x,0,1)" --out _emu_out\home_eval.png
 ```
 
-*(Pass `.\scripts\setup_env.ps1 -SkipEmulator` in headless/CI environments where the GUI emulator is not needed.)*
+*(Pass `.\scripts\setup_env.ps1 -SkipEmulator` in headless/CI environments where the GUI emulator is not needed. Always run repo commands with `.\.venv\Scripts\python.exe`, which includes `hid` and `pillow`.)*
 
 ---
 
@@ -182,7 +185,7 @@ with HPPrimeG2() as calc:
 | [docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md](docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md) | HP Prime hardware, keyboard, apps, and functions guide |
 | [docs/HP_Prime_User_Guide_EN.pdf](docs/HP_Prime_User_Guide_EN.pdf) | Official HP Prime User Guide (English PDF) |
 | [tools/decode_pcap.py](tools/decode_pcap.py) | Standalone USBPcap HID interrupt parser and `zlib` inspector |
-| [tools/emu_driver.py](tools/emu_driver.py) | Headless Windows `HPPrime.exe` automation CLI (`load`, `check`, `run`, `eval`, auto-`Info` capture) |
+| [tools/emu_driver.py](tools/emu_driver.py) | Headless Windows `HPPrime.exe` automation CLI (`load` via ~1s Qt clipboard paste/`--no-paste`, `run` via digit `1..9` `CHOOSE` keys, `eval`, LCD polling, `0-x` negative `INPUT`, auto-`Info` capture) |
 | [tools/test_ppl_syntax.py](tools/test_ppl_syntax.py) | HP Prime G2 static PPL linter, CAS runtime rule checker, and AST parser |
 | [scripts/setup_env.ps1](scripts/setup_env.ps1) | Zero-to-ready Windows bootstrap (`.venv`, `hpprime[emu]`, `HP.PrimeVirtualCalculator`, tests) |
 | [AGENTS.md](AGENTS.md) | Always-on agent rules for PPL authoring, CAS constraints, and emulator testing |

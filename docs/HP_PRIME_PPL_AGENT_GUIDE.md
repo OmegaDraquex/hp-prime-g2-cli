@@ -22,7 +22,7 @@ The HP Prime G2 supports two runtimes: **HP PPL** and **MicroPython**. For games
 
 ---
 
-## 2. The 10 Inviolable Compiler Rules (The "Never Do" List)
+## 2. Inviolable Compiler & Firmware 2.4.2 Runtime Rules (The "Never Do" List)
 
 The HP Prime G2 PPL compiler is notoriously unforgiving. The compiler will reject your source file with a cryptic `"Syntax Error"` if you violate any of the following hardware and language constraints:
 
@@ -148,6 +148,48 @@ The HP Prime G2 PPL compiler is notoriously unforgiving. The compiler will rejec
 
 ### Rule 14: Pass an Interior Float Guess `x0` to `CAS.fsolve`
 * `CAS.fsolve(expr, CAS.x, x0)` expects a scalar initial guess inside the support (e.g., `(CAS.evalf(aExpr) + CAS.evalf(bExpr)) / 2` or `CAS.evalf(aExpr) + 1`), avoiding interval range syntax (`CAS.x = a..b`) and endpoint zeros where derivatives vanish.
+
+### Rule 15: Function/Identifier Limits & Terminal `CHOOSE` Transition Delay
+* Keep **`<= 32` total `LOCAL` variables per function** (`<= 6-8` per `LOCAL` declaration line).
+* Do not use `IFERR` (disallowed by the strict validator) and never begin identifiers with `_`.
+* When a module jumps straight from `CHOOSE` to `PRINT(...)` without an intermediate `INPUT` dialog, add `WAIT(0.15);` before the first `PRINT` so early lines are never clipped during the view transition.
+
+### Rule 16: Keep CAS Objects Native — Never Round-Trip `STRING(casObj)` into `ParseCAS`
+* Converting a symbolic CAS object with `STRING(casObj)` renders negative signs as **Unicode unary minus (`−`)** and formats `π` / `i`, which fails with syntax/type errors if concatenated back into `ParseCAS(...)` (e.g., inside recursion or derivative loops).
+* ❌ **WRONG**: `acc := ParseCAS("simplify(" + STRING(acc) + "-" + STRING(A(j)) + ")");`
+* ✅ **CORRECT**: Keep native CAS handles and operate with `CAS.*` calls:
+  ```ppl
+  acc := CAS.simplify(acc - A(j) * hRec(i - j + 1));
+  xjw := CAS.simplify(CAS.exp2trig(xjw));
+  ```
+
+### Rule 17: Fold `-infinity` Integration Bounds onto `+infinity` via `subst(f, v, -v)`
+* On HP Prime firmware 2.4.2 CAS, `int(..., t, -infinity, 0)` (and direct `-infinity..+infinity`) returns `undef` on several common signals such as `abs((4*sin(3*pi*t))/(pi*t))^2` even though `0..+infinity` evaluates cleanly to `24`.
+* Eliminate `-infinity` as a lower integration limit by folding via substitution:
+  ```ppl
+  IF (aB == "-infinity") AND (bB == "+infinity") THEN
+    eAns := ParseCAS("simplify(int((abs(" + xS + "))^2,t,0,+infinity)+int((abs(subst(" + xS + ",t,-t)))^2,t,0,+infinity))");
+  ELSE
+    IF aB == "-infinity" THEN
+      eAns := ParseCAS("simplify(int((abs(subst(" + xS + ",t,-t)))^2,t,-(" + bB + "),+infinity))");
+    ELSE
+      eAns := ParseCAS("simplify(int((abs(" + xS + "))^2,t," + aB + "," + bB + "))");
+    END;
+  END;
+  ```
+
+### Rule 18: Verified CAS Algebra Patterns (Pole Cancellation, Repeated Poles, Long Division)
+* **Cancelled poles:** Build the pole polynomial from `denom(simplify(H(u)))` rather than raw input coefficients so cancelled poles are excluded automatically.
+* **Repeated-pole multiplicity:** Count multiplicity symbolically via a derivative check in `CAS.z`:
+  ```ppl
+  mult := 0;
+  gU := maxDeg;
+  WHILE (mult < nA) AND (ABS(CAS.evalf(CAS.subst(gU, CAS.z, pVal))) < 1e-7) DO
+    mult := mult + 1;
+    gU := CAS.diff(gU, CAS.z);
+  END;
+  ```
+* **Partial fractions, `ilaplace` & improper systems:** Invert individual `partfrac` terms (avoid forcing a common denominator before `ilaplace`), use `quo`/`rem` polynomial long division so feedthrough `delta(t)` terms stay outside `(...)*u(t)`, and apply `CAS.exp2trig` when simplifying complex exponential transforms.
 
 ---
 
@@ -469,19 +511,27 @@ Before delivering any PPL code to the user, run the test toolchain in the worksp
 
 ## 10. Agentic Virtual Calculator (`HPPrime.exe`) Testing Workflow
 
-Static checks alone cannot verify CAS evaluation or firmware runtime behavior. Always test against the real emulator via [tools/emu_driver.py](../tools/emu_driver.py):
+Static checks alone cannot verify CAS evaluation or firmware runtime behavior. Always test against the real emulator via [tools/emu_driver.py](../tools/emu_driver.py) using `.\.venv\Scripts\python.exe` (which has `hid` and `pillow`):
 
-1. **Install on Windows:** `.\scripts\setup_env.ps1` (installs `HP.PrimeVirtualCalculator` via `winget`, creates `.venv`, installs `pillow`).
-2. **Fresh load & compile check:**
+1. **Install on Windows:** `.\scripts\setup_env.ps1` (installs `HP.PrimeVirtualCalculator` via `winget`, creates `.venv`, installs `hpprime[emu]`).
+2. **Fast clipboard load & compile check (~1s for 1,400+ lines):**
    ```powershell
    .\.venv\Scripts\python.exe tools\emu_driver.py load path\to\MYPROG.ppl --name MYPROG --fresh --out _emu_out
    ```
-   - On `Syntax Error`, `emu_driver.py` presses `Esc` automatically so `check_error_line.png` shows the cursor on the exact failing line. Repeat `Check -> Esc -> fix -> reload` until `check.png` shows `No errors in the program`.
+   - `emu_driver.py` loads via Qt `Edit -> Paste` (`CF_UNICODETEXT` with 64-bit-safe `ctypes.c_void_p` save/restore of your Windows clipboard) and falls back automatically to `WM_CHAR` streaming (`--no-paste` forces streaming). This cuts large program loads from ~240s to ~1s with zero dropped characters.
+   - On `Syntax Error`, `emu_driver.py` presses `Esc` automatically so `check_error_line.png` shows the cursor on the exact failing line. Repeat until `check.png` shows `No errors in the program`.
 3. **Live execution & runtime error diagnosis:**
    ```powershell
    .\.venv\Scripts\python.exe tools\emu_driver.py run MYPROG --menus 4,1 --confirm-input --wait 5.0 --out _emu_out
    ```
-   - On runtime errors, `emu_driver.py` clicks `[Info]` (`(505, 597)`) and saves `run_error_info.png` showing the exact failing statement.
-4. **Key UI automation invariants handled automatically by `emu_driver.py`:**
+   - Selects `CHOOSE` rows `1..9` with single keystrokes (`0x31..0x39`), falling back to `Down + OK` for `>= 10`.
+   - On runtime errors, `emu_driver.py` automatically clicks `[Info]` (`(505, 597)`) and saves `run_error_info.png` showing the exact failing statement (pass `--no-capture-info` to skip).
+4. **Fast Testing Strategy (Math vs. UX):**
+   - Validate pure CAS/math expressions in `<5s` via batch Home `eval` (`tools\emu_driver.py eval "..." --out _emu_out\home_eval.png`) or a small companion PPL test script, reserving multi-step GUI clicking strictly for `CHOOSE`/`INPUT`/`MSGBOX` UX smoke tests.
+5. **Key UI automation invariants & pitfalls handled by `emu_driver.py`:**
    - Repositions `HPPrime.exe` to `(100, 0)` so bottom keys (`Shift`, `1`) are never clipped off 1080p/1440p screens.
-   - Wakes cleanly without clicking `F1` (avoids accidentally clicking `Edit`), verifies cyan `↑S` before clicking `1 (Program)`, checks `(300, 285)` highlight before `Run` (avoiding double-tap opening Editor), navigates `CHOOSE` via `Down` + `OK`, and dismisses `WAIT(0)` with `Esc`.
+   - Wakes cleanly via `reset_home()` without clicking `F1` (avoids clicking `Edit`), verifies cyan `↑S` before clicking `1 (Program)` or `Clear`, and checks `(300, 285)` highlight before `Run` (avoiding double-tap opening Editor).
+   - **Home history scroll race:** Pressing `Enter` on a program name on Home scrolls the text into Home history (~50ms) *before* the first `CHOOSE` dialog renders — use `launch_program_from_home()` so menu keys wait for the actual dialog.
+   - **Negative numeric `INPUT` fields (`Ans-` trap):** Typing leading `'-'` in an empty numeric field produces `Ans-`; `edit_field_num()` automatically prefixes `'-'` with `'0'` (`0-1`).
+   - **1-field vs. multi-field `INPUT` dialogs:** 1-field dialogs submit immediately on `edit_field_*`'s own `OK`; multi-field dialogs advance to the next field and require one final `confirm_dialog()`.
+   - Dismisses `WAIT(0)` with `Esc` and exits modules cleanly via `exit_module_to_home()`.

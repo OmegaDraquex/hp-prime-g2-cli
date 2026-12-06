@@ -11,10 +11,13 @@ except ImportError:  # pragma: no cover - optional [emu] extra
     Image = None
 
 from tools.emu_driver import (
+    build_arg_parser,
     compact_ppl_lines,
+    format_numeric_input,
     has_error_icon,
     is_row_highlighted_pixel,
     is_shift_active_pixel,
+    resolve_eval_out_path,
 )
 from tools.test_ppl_syntax import Parser, lex, validate_ppl
 
@@ -148,6 +151,13 @@ END;
             compact_ppl_lines(raw),
             ["EXPORT F()", "BEGIN", "RETURN 1;", "END;"],
         )
+        self.assertEqual(format_numeric_input("-1"), "0-1")
+        self.assertEqual(format_numeric_input(" -2.5 "), "0-2.5")
+        self.assertEqual(format_numeric_input("3"), "3")
+        self.assertEqual(format_numeric_input("0"), "0")
+        self.assertEqual(format_numeric_input(""), "")
+        self.assertEqual(resolve_eval_out_path("_emu_out"), Path("_emu_out") / "home_eval.png")
+        self.assertEqual(resolve_eval_out_path("_emu_out/x.png"), Path("_emu_out/x.png"))
         self.assertTrue(is_shift_active_pixel((0, 255, 255, 255)))
         self.assertFalse(is_shift_active_pixel((0, 60, 166, 255)))
         self.assertTrue(is_row_highlighted_pixel((173, 204, 255, 255)))
@@ -162,6 +172,25 @@ END;
                 for x in range(180, 220):
                     img_err.putpixel((x, y), (190, 20, 20, 255))
             self.assertTrue(has_error_icon(img_err))
+
+    def test_emu_driver_cli_parser(self) -> None:
+        parser = build_arg_parser()
+        args_load = parser.parse_args(["load", "foo.ppl", "--no-paste", "--no-fresh"])
+        self.assertEqual(args_load.cmd, "load")
+        self.assertTrue(args_load.no_paste)
+        self.assertTrue(args_load.no_fresh)
+
+        args_run = parser.parse_args(
+            ["run", "MYPROG", "--menus", "4,1", "--confirm-input", "--no-capture-info"]
+        )
+        self.assertEqual(args_run.cmd, "run")
+        self.assertEqual(args_run.menus, "4,1")
+        self.assertTrue(args_run.confirm_input)
+        self.assertTrue(args_run.no_capture_info)
+
+        args_eval = parser.parse_args(["eval", "1+1", "--out", "_emu_out"])
+        self.assertEqual(args_eval.cmd, "eval")
+        self.assertEqual(args_eval.out, Path("_emu_out"))
 
 
 if __name__ == "__main__":

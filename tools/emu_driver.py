@@ -2,12 +2,16 @@
 
 Encapsulates all firmware 2.4.2 UI quirks verified against real HPPrime.exe sessions:
 - Repositions the 676x1556 skin window to (100, 0) via SetWindowPos so bottom Shift/1 keys stay on-screen.
-- Wakes cleanly via Esc x2 + Home (never F1, which opens Edit if Program Catalog restored).
-- Verifies cyan Shift indicator (23, 187) before pressing 1 (Program).
+- Loads program source in ~1s via Qt Edit -> Paste (64-bit-safe clipboard save/restore) with automatic
+  WM_CHAR streaming fallback (--no-paste to force streaming).
+- Wakes cleanly via Esc + Home (never F1, which opens Edit if Program Catalog restored).
+- Verifies cyan Shift indicator (23, 187) before pressing 1 (Program) or Clear.
 - Never re-clicks an already-highlighted row in Program Catalog before tapping Run.
 - Never sends VK_HOME inside the Program Editor (triggers calculator [Home] and exits).
-- Navigates CHOOSE menus via Down-arrow (0x28) + OK, exits WAIT(0) via Esc (0x1B), and captures
-  runtime Info dialogs automatically on error.
+- Waits past Home history scroll (~50ms) before sending keys to the first CHOOSE dialog.
+- Navigates CHOOSE menus via direct digit keys 1..9 (0x31..0x39) with Down+OK fallback,
+  formats negative numeric INPUT values as '0-x' (avoiding Ans-), exits modules cleanly via
+  Esc -> option 2, and captures runtime Info dialogs automatically on error.
 """
 
 from __future__ import annotations
@@ -37,10 +41,16 @@ BTN_SHIFT = (60, 1360)
 BTN_PROG_1 = (175, 1360)
 EDITOR_BODY = (350, 260)
 CATALOG_ROW_2 = (200, 240)
+MENU_EDIT_POS = (270, 15)
+LCD_CROP_TOP = 115
+LCD_CROP_BOTTOM = 680
 
 # Captured PNG image pixels (title+menu offset x=11, y=45).
 SHIFT_INDICATOR_PX = (23, 187)
 ROW_2_HIGHLIGHT_PX = (300, 285)
+
+CF_UNICODETEXT = 13
+GMEM_MOVEABLE_ZERO = 0x0042
 
 VK_RETURN = 0x0D
 VK_ESCAPE = 0x1B
@@ -60,6 +70,22 @@ def compact_ppl_lines(source_code: str) -> list[str]:
         for ln in source_code.splitlines()
         if ln.strip() and not ln.strip().startswith("//")
     ]
+
+
+def format_numeric_input(val: str) -> str:
+    """Format numeric INPUT string so leading '-' becomes '0-...' (avoids Ans- trap)."""
+    cleaned = val.strip()
+    if cleaned.startswith("-"):
+        return "0" + cleaned
+    return cleaned
+
+
+def resolve_eval_out_path(out_path: Path | str) -> Path:
+    """Resolve an `eval --out` destination to a PNG file path cleanly."""
+    p = Path(out_path)
+    if p.is_dir() or not p.suffix:
+        return p / "home_eval.png"
+    return p
 
 
 def is_shift_active_pixel(rgb: Sequence[int]) -> bool:
@@ -100,7 +126,22 @@ def _win32():
 
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
+    kernel32 = ctypes.windll.kernel32
     user32.SetProcessDPIAware()
+
+    # 64-bit-safe pointer signatures for clipboard operations.
+    kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_int
+    kernel32.GlobalFree.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalFree.restype = ctypes.c_void_p
+    user32.GetClipboardData.argtypes = [wintypes.UINT]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    user32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
 
     class BITMAPINFOHEADER(ctypes.Structure):
         _fields_ = [
@@ -135,6 +176,7 @@ class HPPrimeEmulator:
         self.proc: subprocess.Popen | None = None
         self.hwnd: int | None = None
         self._u32, self._g32, self._wintypes, self._bih = _win32()
+        self._k32 = ctypes.windll.kernel32
 
     def __enter__(self) -> "HPPrimeEmulator":
         self.launch()
@@ -264,6 +306,156 @@ class HPPrimeEmulator:
         self.click(*BTN_PROG_1)
         time.sleep(1.0)
 
+    def lcd_bytes(self) -> bytes:
+        """Capture the calculator LCD region as raw bytes for fast screen-change polling."""
+        img = self.capture()
+        w, h = img.size
+        crop = img.crop((0, min(LCD_CROP_TOP, h), w, min(LCD_CROP_BOTTOM, h)))
+        return crop.tobytes()
+
+    def wait_for_change(
+        self,
+        prev_bytes: bytes,
+        timeout: float = 4.0,
+        poll: float = 0.12,
+        settle: float = 0.15,
+    ) -> bool:
+        """Poll LCD until pixels differ from prev_bytes; returns True on change."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.lcd_bytes() != prev_bytes:
+                if settle > 0:
+                    time.sleep(settle)
+                return True
+            time.sleep(poll)
+        return False
+
+    def wait_until_stable(
+        self,
+        timeout: float = 3.0,
+        stable_for: float = 0.35,
+        poll: float = 0.12,
+    ) -> None:
+        """Wait until two consecutive LCD snapshots separated by stable_for match."""
+        deadline = time.monotonic() + timeout
+        prev = self.lcd_bytes()
+        while time.monotonic() < deadline:
+            time.sleep(stable_for)
+            cur = self.lcd_bytes()
+            if cur == prev:
+                return
+            prev = cur
+            time.sleep(poll)
+
+    def _open_clipboard(self, retries: int = 5) -> bool:
+        for _ in range(retries):
+            if self._u32.OpenClipboard(0):
+                return True
+            time.sleep(0.05)
+        return False
+
+    def _get_clipboard_text(self) -> str | None:
+        if not self._u32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+            return None
+        if not self._open_clipboard():
+            return None
+        try:
+            h = self._u32.GetClipboardData(CF_UNICODETEXT)
+            if not h:
+                return None
+            ptr = self._k32.GlobalLock(h)
+            try:
+                return ctypes.wstring_at(ptr) if ptr else None
+            finally:
+                if ptr:
+                    self._k32.GlobalUnlock(h)
+        finally:
+            self._u32.CloseClipboard()
+
+    def _set_clipboard_text(self, text: str) -> bool:
+        if not self._open_clipboard():
+            return False
+        data = (text + "\x00").encode("utf-16le")
+        h = self._k32.GlobalAlloc(GMEM_MOVEABLE_ZERO, len(data))
+        if not h:
+            self._u32.CloseClipboard()
+            return False
+        try:
+            self._u32.EmptyClipboard()
+            ptr = self._k32.GlobalLock(h)
+            if not ptr:
+                self._k32.GlobalFree(h)
+                return False
+            ctypes.memmove(ptr, data, len(data))
+            self._k32.GlobalUnlock(h)
+            if not self._u32.SetClipboardData(CF_UNICODETEXT, h):
+                self._k32.GlobalFree(h)
+                return False
+            # System owns clipboard handle after SetClipboardData succeeds.
+            return True
+        finally:
+            self._u32.CloseClipboard()
+
+    def _find_qt_popup(self) -> int | None:
+        assert self.proc is not None
+        res: list[int] = []
+        EnumProc = ctypes.WINFUNCTYPE(ctypes.c_bool, self._wintypes.HWND, self._wintypes.LPARAM)
+
+        def cb(hwnd, _lp):
+            if hwnd != self.hwnd and self._u32.IsWindowVisible(hwnd):
+                pid = self._wintypes.DWORD()
+                self._u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == self.proc.pid:
+                    cls = ctypes.create_unicode_buffer(128)
+                    self._u32.GetClassNameW(hwnd, cls, 128)
+                    if "QWindowPopup" in cls.value:
+                        res.append(hwnd)
+            return True
+
+        self._u32.EnumWindows(EnumProc(cb), 0)
+        return res[0] if res else None
+
+    def paste_clipboard_text(self, text: str) -> bool:
+        """Paste text via Windows clipboard and HPPrime.exe Qt Edit->Paste menu."""
+        assert self.hwnd is not None
+        orig = self._get_clipboard_text()
+        try:
+            if not self._set_clipboard_text(text):
+                return False
+            before = self.lcd_bytes()
+            self.click(*MENU_EDIT_POS)
+            popup_hwnd: int | None = None
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                popup_hwnd = self._find_qt_popup()
+                if popup_hwnd:
+                    break
+                time.sleep(0.05)
+            if not popup_hwnd:
+                return False
+            for vk in (VK_DOWN, VK_DOWN, VK_RETURN):
+                self._u32.PostMessageW(popup_hwnd, WM_KEYDOWN, vk, 0)
+                time.sleep(0.04)
+                self._u32.PostMessageW(popup_hwnd, WM_KEYUP, vk, 0)
+                time.sleep(0.08)
+            return self.wait_for_change(before, timeout=3.0, settle=0.25)
+        finally:
+            if orig is not None:
+                self._set_clipboard_text(orig)
+
+    def paste_program_source(self, lines: Sequence[str]) -> tuple[float, bool]:
+        """Load program lines via clipboard paste, falling back to WM_CHAR streaming."""
+        lines_list = list(lines)
+        self.click(*EDITOR_BODY)
+        time.sleep(0.25)
+        t0 = time.monotonic()
+        if self.paste_clipboard_text("\n".join(lines_list)):
+            self.wait_until_stable(timeout=4.0, stable_for=0.35)
+            return time.monotonic() - t0, True
+        print("WARN: Qt Edit->Paste failed; falling back to WM_CHAR streaming", file=sys.stderr)
+        elapsed = self.stream_program_lines(lines_list)
+        return elapsed, False
+
     def stream_program_lines(self, lines: Iterable[str]) -> float:
         assert self.hwnd is not None
         lines_list = list(lines)
@@ -284,6 +476,7 @@ class HPPrimeEmulator:
         name: str,
         fresh: bool = True,
         out_dir: Path | str | None = None,
+        use_paste: bool = True,
     ) -> tuple[bool, Path | None]:
         """Load source into HPPrime.exe and run Check. Returns (ok, error_line_screenshot)."""
         if fresh:
@@ -314,14 +507,26 @@ class HPPrimeEmulator:
                 time.sleep(0.35)
             self.click(*BTN_EDIT_OR_CMDS)
             time.sleep(1.2)
+            # Clear existing program contents before pasting/streaming so --no-fresh never appends.
+            self.press_shift_verified()
+            self.click(*BTN_ESC_CLEAR)
+            time.sleep(0.6)
+            self.click(*BTN_CHECK_RUN_OK)
+            time.sleep(0.6)
 
         lines = compact_ppl_lines(source_code)
-        self.stream_program_lines(lines)
-        time.sleep(0.8)
+        if use_paste:
+            elapsed, used_paste = self.paste_program_source(lines)
+            print(f"Loaded {len(lines)} lines in {elapsed:.2f}s (paste={used_paste})")
+        else:
+            elapsed = self.stream_program_lines(lines)
+            time.sleep(0.8)
+            print(f"Streamed {len(lines)} lines in {elapsed:.2f}s (paste=False)")
 
-        # Tap Check (F6)
+        # Tap Check (F6) and poll for Check result popup.
+        before_chk = self.lcd_bytes()
         self.click(*BTN_CHECK_RUN_OK)
-        time.sleep(4.0)
+        self.wait_for_change(before_chk, timeout=6.0, settle=0.25)
         check_img = self.capture(Path(out_dir) / "check.png" if out_dir else None)
 
         err_path: Path | None = None
@@ -348,13 +553,89 @@ class HPPrimeEmulator:
             self.capture(Path(out_dir) / "catalog_saved.png")
         return True, None
 
-    def choose_menu_row(self, row_1based: int) -> None:
-        """Select a 1-based row in a CHOOSE dialog reliably using Down arrow + OK."""
+    def choose_menu_row(self, row_1based: int, use_digit: bool = True) -> None:
+        """Select a 1-based row in a CHOOSE dialog via digit key (1-9) or Down+OK fallback."""
+        before = self.lcd_bytes()
+        if use_digit and 1 <= row_1based <= 9:
+            self.send_vk(0x30 + row_1based)
+            self.wait_for_change(before, timeout=2.5, settle=0.15)
+            return
         for _ in range(max(0, row_1based - 1)):
             self.send_vk(VK_DOWN)
-            time.sleep(0.12)
+            time.sleep(0.22)
         self.click(*BTN_CHECK_RUN_OK)
-        time.sleep(0.9)
+        self.wait_for_change(before, timeout=2.5, settle=0.15)
+
+    def launch_program_from_home(self, name: str, menu_wait: float = 1.4) -> None:
+        """Run a zero-arg program from Home and wait past the ~50ms Home history scroll."""
+        self.reset_home()
+        self.send_text_sync(name, delay=0.04)
+        time.sleep(0.2)
+        self.send_vk(VK_RETURN)
+        time.sleep(menu_wait)
+        self.wait_until_stable(timeout=1.5, stable_for=0.2)
+
+    def _edit_focused_field(self, raw_text: str, wait: float = 0.2) -> None:
+        before_edit = self.lcd_bytes()
+        self.click(*BTN_EDIT_OR_CMDS)
+        self.wait_for_change(before_edit, timeout=2.0, settle=0.1)
+        self.press_shift_verified()
+        self.click(*BTN_ESC_CLEAR)
+        time.sleep(0.25)
+        self.send_text_sync(raw_text, delay=0.03)
+        time.sleep(0.2)
+        before_ok = self.lcd_bytes()
+        self.click(*BTN_CHECK_RUN_OK)
+        self.wait_for_change(before_ok, timeout=2.0, settle=wait)
+
+    def edit_field_str(self, val: str, wait: float = 0.2) -> None:
+        """Edit focused string INPUT field.
+
+        Note: 1-field INPUT dialogs submit immediately on OK; multi-field dialogs advance
+        to the next field and require a final `confirm_dialog()`.
+        """
+        self._edit_focused_field(chr(34) + val, wait=wait)
+
+    def edit_field_num(self, val: str, wait: float = 0.2) -> None:
+        """Edit focused numeric INPUT field safely (formats '-x' as '0-x' to avoid Ans-).
+
+        Note: 1-field INPUT dialogs submit immediately on OK; multi-field dialogs advance
+        to the next field and require a final `confirm_dialog()`.
+        """
+        self._edit_focused_field(format_numeric_input(val), wait=wait)
+
+    def confirm_dialog(self, wait_stable: float = 0.0) -> None:
+        """Click OK on a dialog/MSGBOX and optionally wait for Terminal output to stabilize."""
+        before = self.lcd_bytes()
+        self.click(*BTN_CHECK_RUN_OK)
+        self.wait_for_change(before, timeout=3.0, settle=0.15)
+        if wait_stable > 0:
+            self.wait_until_stable(timeout=wait_stable, stable_for=0.55)
+
+    def dismiss_pause(self, wait_stable: float = 2.5) -> None:
+        """Dismiss a PauseStep (`WAIT(0)`) prompt cleanly and wait for subsequent output."""
+        before = self.lcd_bytes()
+        self.send_vk(VK_ESCAPE)
+        self.wait_for_change(before, timeout=3.0, settle=0.15)
+        if wait_stable > 0:
+            self.wait_until_stable(timeout=wait_stable, stable_for=0.55)
+
+    def exit_module_to_home(self, exit_row: int = 2) -> None:
+        """Exit PauseStep('Done') -> EndMenu -> exit_row ('Exit to Home')."""
+        before = self.lcd_bytes()
+        self.send_vk(VK_ESCAPE)
+        self.wait_for_change(before, timeout=2.5, settle=0.15)
+        self.choose_menu_row(exit_row)
+
+    def reset_home(self) -> None:
+        """Dismiss any stray dialog cleanly and return to an empty Home command line."""
+        for _ in range(4):
+            self.send_vk(VK_ESCAPE)
+            time.sleep(0.25)
+        self.click(*BTN_HOME)
+        time.sleep(0.75)
+        self.click(*BTN_ESC_CLEAR)
+        time.sleep(0.25)
 
     def run_program(
         self,
@@ -424,11 +705,12 @@ class HPPrimeEmulator:
         self._u32.SendMessageW(self.hwnd, WM_KEYDOWN, VK_RETURN, 0)
         self._u32.SendMessageW(self.hwnd, WM_KEYUP, VK_RETURN, 0)
         time.sleep(1.0)
-        if out_path:
-            self.capture(out_path)
+        if out_path is not None:
+            self.capture(resolve_eval_out_path(out_path))
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for headless HPPrime.exe automation."""
     parser = argparse.ArgumentParser(description="Headless HPPrime.exe automation tool")
     parser.add_argument("--exe", type=Path, default=DEFAULT_EXE, help="Path to HPPrime.exe")
     parser.add_argument("--calc-dir", type=Path, default=DEFAULT_CALC_DIR, help="HP Prime Documents folder")
@@ -439,6 +721,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_load.add_argument("--name", help="Program name (defaults to file stem)")
     p_load.add_argument("--fresh", action="store_true", help="Delete any existing .hpprgm first (default)")
     p_load.add_argument("--no-fresh", action="store_true", help="Reuse existing .hpprgm instead of deleting")
+    p_load.add_argument("--no-paste", action="store_true", help="Force slower WM_CHAR streaming instead of Qt clipboard paste")
     p_load.add_argument("--out", type=Path, default=Path("_emu_out"))
 
     p_run = sub.add_parser("run", help="Run a program in HPPrime.exe and capture output")
@@ -446,18 +729,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_run.add_argument("--menus", default="", help="Comma-separated 1-based CHOOSE rows, e.g. 4,1")
     p_run.add_argument("--confirm-input", action="store_true", help="Press OK on default INPUT dialog")
     p_run.add_argument("--wait", type=float, default=5.0, help="Seconds to wait for execution")
+    p_run.add_argument("--no-capture-info", action="store_true", help="Skip clicking Info on runtime error dialogs")
     p_run.add_argument("--out", type=Path, default=Path("_emu_out"))
 
     p_eval = sub.add_parser("eval", help="Evaluate an expression on the Home screen")
     p_eval.add_argument("expr")
     p_eval.add_argument("--out", type=Path, default=Path("_emu_out/home_eval.png"))
+    return parser
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
     args = parser.parse_args(argv)
     with HPPrimeEmulator(exe_path=args.exe, calc_dir=args.calc_dir) as emu:
         if args.cmd == "load":
             name = args.name or args.file.stem
             src = args.file.read_text(encoding="utf-8")
-            ok, err_png = emu.load_and_check(src, name=name, fresh=not args.no_fresh, out_dir=args.out)
+            ok, err_png = emu.load_and_check(
+                src,
+                name=name,
+                fresh=not args.no_fresh,
+                out_dir=args.out,
+                use_paste=not args.no_paste,
+            )
             if ok:
                 print(f"CHECK PASS: {name} compiled cleanly (screenshots in {args.out})")
                 return 0
@@ -472,6 +766,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 confirm_input=args.confirm_input,
                 wait_sec=args.wait,
                 out_dir=args.out,
+                capture_info=not args.no_capture_info,
             )
             if ok:
                 print(f"RUN PASS: output captured at {path}")
@@ -480,8 +775,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
         if args.cmd == "eval":
-            emu.eval_home(args.expr, out_path=args.out)
-            print(f"EVAL DONE: screenshot saved to {args.out}")
+            resolved_out = resolve_eval_out_path(args.out)
+            emu.eval_home(args.expr, out_path=resolved_out)
+            print(f"EVAL DONE: screenshot saved to {resolved_out}")
             return 0
 
     return 2
