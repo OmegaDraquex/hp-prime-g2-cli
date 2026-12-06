@@ -1,16 +1,33 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "hpprime"
 version = "0.1.0"
 description = "CLI tool for communicating with the HP Prime G2 graphing calculator over USB HID"
-requires-python = ">=3.12"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+classifiers = [
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Utilities",
+]
 dependencies = [
     "hidapi>=0.14",
     "click>=8.1",
 ]
+
+[project.urls]
+Homepage = "https://github.com/OmegaDraquex/hp-prime-g2-cli"
+Repository = "https://github.com/OmegaDraquex/hp-prime-g2-cli"
+Issues = "https://github.com/OmegaDraquex/hp-prime-g2-cli/issues"
 
 [project.optional-dependencies]
 emu = [

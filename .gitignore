@@ -15,3 +15,6 @@ installers/
 
 # Temporary emulator captures
 _emu_out/
+
+# Vendor documentation (keep locally if desired, do not commit)
+docs/HP_Prime_User_Guide_EN.pdf

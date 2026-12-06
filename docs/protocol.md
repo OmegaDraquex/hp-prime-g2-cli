@@ -6,7 +6,7 @@ Reverse-engineered from USBPcap captures (`captures/01_connect_and_send.pcap`, `
 
 - **VID / PID:** `0x03F0` / `0x2441` (`HP Prime`, Usage Page `0x0081`, Usage `0x0082`, Interface `0`)
 - **Endpoints:** Interrupt OUT (`0x02`) and Interrupt IN (`0x81`), fixed **1024-byte** reports
-- **Report ID:** None on the USB wire. On Windows via `hidapi`, prepend a single `0x00` Report ID byte (`1025` bytes total) to `write()`, and `read(1024)` returns the raw 1024-byte report.
+- **Report ID:** None on the USB wire. Across Windows, Linux, and macOS via `hidapi`, prepend a single `0x00` Report ID byte (`1025` bytes total) to `write()`, and `read(1024)` returns the raw 1024-byte report.
 
 ## 2. Session Handshake
 

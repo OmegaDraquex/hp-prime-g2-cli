@@ -1,7 +1,7 @@
 # HP Prime G2 PPL & CLI Engineering Rules
 
 ## Zero-to-Testing Quickstart (Fresh Clone)
-1. Run `.\scripts\setup_env.ps1` (creates `.venv`, installs `hpprime` + `pillow`, installs `HP.PrimeVirtualCalculator` via `winget` if missing, and runs tests). Pass `-SkipEmulator` in headless/CI environments.
+1. **Cross-platform (`Python >= 3.10`):** `hpprime`, `tools/test_ppl_syntax.py`, and the offline `unittest` suite work on Windows, Linux, and macOS (`pip install -e .`). On Windows, run `.\scripts\setup_env.ps1` (creates `.venv`, installs `hpprime[emu]`, installs `HP.PrimeVirtualCalculator` via `winget` if missing, and runs tests; pass `-SkipEmulator` in headless/CI environments). `scripts/setup_env.ps1` and `tools/emu_driver.py` are Windows-only (`HPPrime.exe`).
 2. Lint & AST-check any PPL file: `.\.venv\Scripts\python.exe tools\test_ppl_syntax.py <file.ppl>`
 3. Run offline & syntax regression suite: `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`
 4. Compile-check and live-test in the Virtual Calculator (`HPPrime.exe`): `.\.venv\Scripts\python.exe tools\emu_driver.py ...` (see `.agents/skills/hp-prime-ppl-dev/SKILL.md`).

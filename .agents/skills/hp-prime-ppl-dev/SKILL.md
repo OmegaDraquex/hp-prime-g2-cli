@@ -12,13 +12,11 @@ Follow this end-to-end workflow to go from zero to a verified `.ppl` program on 
 
 ## 1. Environment Bootstrap (First Time on a Fresh Clone)
 
-Run the bootstrap script from the repo root:
-
-```powershell
-.\scripts\setup_env.ps1
-```
-
-This creates `.venv`, installs `hpprime` and `pillow`, installs `HP.PrimeVirtualCalculator` via `winget` if not present, and runs the offline `unittest` suite.
+- **Windows:** Run the bootstrap script from the repo root (creates `.venv`, installs `hpprime[emu]`, installs `HP.PrimeVirtualCalculator` via `winget` if not present, and runs the offline `unittest` suite; note `scripts/setup_env.ps1` and `tools/emu_driver.py` are Windows-only):
+  ```powershell
+  .\scripts\setup_env.ps1
+  ```
+- **Linux / macOS (`Python >= 3.10`):** Create a venv and run `pip install -e .` to use `hpprime`, `tools/test_ppl_syntax.py`, and the offline `unittest` suite cross-platform.
 
 ## 2. Write Compliant PPL Code
 
@@ -38,9 +36,9 @@ Always use `.\.venv\Scripts\python.exe` (it provides both `hid` and `pillow`):
 
 Fix any errors or warnings until `test_ppl_syntax.py` reports `0 errors, 0 warnings`.
 
-## 4. Emulator Compile-Check & Live Runtime Verification
+## 4. Emulator Compile-Check & Live Runtime Verification (Windows Only)
 
-Use [tools/emu_driver.py](../../../tools/emu_driver.py) to test against real HP Prime firmware (`HPPrime.exe`) headlessly (DPI-aware `PrintWindow` captures, no foreground focus needed):
+On Windows, use [tools/emu_driver.py](../../../tools/emu_driver.py) to test against real HP Prime firmware (`HPPrime.exe`) headlessly (DPI-aware `PrintWindow` captures, no foreground focus needed):
 
 1. **Fast load + compile check (`Check`):**
    ```powershell

@@ -13,7 +13,7 @@ from hpprime.files import (
     encode_delete_object,
     encode_ppl_program,
 )
-from hpprime.protocol import chunk_v3_message
+from hpprime.protocol import _hid_open_hint, chunk_v3_message
 from tools.decode_pcap import parse_pcap_usb_hid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -169,6 +169,12 @@ class TestProtocolOffline(unittest.TestCase):
         msgs = _reassemble_v3_messages(CAPTURES / "03_delete.pcap")
         self.assertEqual(encode_delete_object("clitest"), msgs[561])
         self.assertEqual(encode_delete_object("new program"), msgs[609])
+
+    def test_hid_open_hint_by_platform(self) -> None:
+        self.assertIn("HP Connectivity Kit", _hid_open_hint("win32"))
+        self.assertIn("udev", _hid_open_hint("linux"))
+        self.assertIn("Input Monitoring", _hid_open_hint("darwin"))
+        self.assertIn("permissions", _hid_open_hint("freebsd"))
 
 
 if __name__ == "__main__":

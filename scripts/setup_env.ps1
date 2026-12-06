@@ -12,10 +12,10 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $RepoRoot
 
 try {
-    Write-Host "=== 1. Checking Python >= 3.12 ===" -ForegroundColor Cyan
-    $pyVer = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+    Write-Host "=== 1. Checking Python >= 3.10 ===" -ForegroundColor Cyan
+    $pyVer = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}'); raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"
     if ($LASTEXITCODE -ne 0) {
-        throw "Python 3.12+ not found on PATH."
+        throw "Python 3.10+ not found on PATH (found: $pyVer)."
     }
     Write-Host "Found Python $pyVer"
 

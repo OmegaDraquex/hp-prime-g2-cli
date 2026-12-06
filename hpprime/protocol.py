@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import struct
+import sys
 import time
 
 import hid
@@ -54,6 +55,24 @@ def chunk_v3_message(seq: int, payload: bytes) -> list[bytes]:
     return chunks
 
 
+def _hid_open_hint(platform: str | None = None) -> str:
+    """Return an OS-specific troubleshooting hint when hidapi fails to open the device."""
+    plat = (sys.platform if platform is None else platform).lower()
+    if plat.startswith("win"):
+        return "Make sure HP Connectivity Kit is closed (Windows does not share exclusive HID handles)."
+    if plat.startswith("linux"):
+        return (
+            "Make sure no other tool is holding the device and install a udev rule "
+            "granting access to VID=03f0 PID=2441 (see README)."
+        )
+    if plat == "darwin":
+        return (
+            "Make sure HP Connectivity Kit is closed and grant Input Monitoring "
+            "permission to your terminal in System Settings -> Privacy & Security -> Input Monitoring."
+        )
+    return "Make sure HP Connectivity Kit is closed and verify OS USB HID permissions."
+
+
 class HPPrimeG2:
     """Context-managed USB HID client for the HP Prime G2 (VID=0x03F0, PID=0x2441)."""
 
@@ -88,8 +107,7 @@ class HPPrimeG2:
             dev.open_path(devices[0]["path"])
         except OSError as exc:
             raise RuntimeError(
-                f"Unable to open HP Prime G2 HID device: {exc}. "
-                "Make sure HP Connectivity Kit is closed."
+                f"Unable to open HP Prime G2 HID device: {exc}. {_hid_open_hint()}"
             ) from exc
         self._dev = dev
         self._rx_queue.clear()
@@ -111,7 +129,7 @@ class HPPrimeG2:
         if len(report) != self.REPORT_SIZE:
             raise ValueError(f"Expected {self.REPORT_SIZE}-byte report, got {len(report)}")
         dev = self._require_dev()
-        # Windows hidapi expects a leading Report ID byte (0x00) for devices without Report IDs.
+        # hidapi expects a leading Report ID byte (0x00) for devices without Report IDs across OSes.
         written = dev.write(b"\x00" + report)
         if written <= 0:
             raise OSError(f"HID write failed (returned {written})")

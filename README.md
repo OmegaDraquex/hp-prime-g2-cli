@@ -23,12 +23,12 @@ Built by reverse-engineering USBPcap captures between **HP Connectivity Kit 2.4.
 ## Requirements
 
 - **Hardware:** HP Prime G2 graphing calculator (`VID=0x03F0`, `PID=0x2441`) connected via USB
-- **OS:** Windows (tested) or any OS supported by `hidapi` (Linux/macOS with appropriate USB HID permissions)
-- **Python:** `>= 3.12`
-- **Dependencies:** `hidapi >= 0.14`, `click >= 8.1`
+- **OS:** Windows, Linux, or macOS via `hidapi` for the USB CLI/library; `scripts/setup_env.ps1` and `tools/emu_driver.py` target Windows (`HPPrime.exe`)
+- **Python:** `>= 3.10`
+- **Dependencies:** `hidapi >= 0.14`, `click >= 8.1` (plus optional `pillow >= 10.0` via `[emu]` on Windows for emulator screenshots)
 
 > [!IMPORTANT]
-> Close **HP Connectivity Kit** before running `hpprime`. Windows does not share exclusive HID handles cleanly across both processes, and concurrent reads/writes will drop packets.
+> Close **HP Connectivity Kit** before running `hpprime`. Windows (and macOS) do not share exclusive HID handles cleanly across both processes, and concurrent reads/writes will drop packets.
 
 ---
 
@@ -60,6 +60,7 @@ cd hp-prime-g2-cli
 
 ## Installation
 
+### Windows (PowerShell)
 ```powershell
 # Clone the repository
 git clone https://github.com/OmegaDraquex/hp-prime-g2-cli.git
@@ -71,7 +72,31 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[emu]"
 ```
 
-After installation, the CLI entrypoint is available at `.\.venv\Scripts\hpprime.exe` (or `hpprime` when `.venv` is activated).
+After installation on Windows, the CLI entrypoint is available at `.\.venv\Scripts\hpprime.exe` (or `hpprime` when `.venv` is activated).
+
+### macOS / Linux (`bash` / `zsh`)
+```bash
+git clone https://github.com/OmegaDraquex/hp-prime-g2-cli.git
+cd hp-prime-g2-cli
+
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -e .
+```
+
+The CLI entrypoint is at `.venv/bin/hpprime` (or `hpprime` when `.venv` is activated).
+
+### Linux & macOS USB HID Permissions
+
+- **Linux (`udev` rule):** Non-root users typically need `hidraw` access for `VID=03f0` / `PID=2441`. Create `/etc/udev/rules.d/99-hp-prime.rules`:
+  ```udev
+  SUBSYSTEM=="hidraw", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="2441", MODE="0666"
+  ```
+  Then reload rules and replug the calculator:
+  ```bash
+  sudo udevadm control --reload-rules && sudo udevadm trigger
+  ```
+- **macOS (`Input Monitoring`):** Grant **Input Monitoring** permission to your terminal or IDE under **System Settings → Privacy & Security → Input Monitoring**, and make sure **HP Connectivity Kit** is closed.
 
 ---
 
@@ -176,14 +201,14 @@ with HPPrimeG2() as calc:
 | Path | Purpose |
 |---|---|
 | [pyproject.toml](pyproject.toml) | Package metadata and `hpprime` CLI script entrypoint |
+| [LICENSE](LICENSE) | MIT license |
 | [hpprime/crc.py](hpprime/crc.py) | `crc16_xmodem`, `compute_v3_object_crc`, `compute_f7_crc`, and `verify_f7_raw` |
 | [hpprime/files.py](hpprime/files.py) | `0xF7`/`0xEB` object encoder/decoder (`encode_ppl_program`, `encode_delete_object`, `decode_f7_message`, `decode_ppl_source`) |
 | [hpprime/protocol.py](hpprime/protocol.py) | `HPPrimeG2` USB HID V3 transport, chunking (`chunk_v3_message`), ACKs, and handshake |
 | [hpprime/cli.py](hpprime/cli.py) | Click CLI (`info`, `list`, `send`, `pull`, `delete`) |
 | [docs/protocol.md](docs/protocol.md) | Reverse-engineered HP Prime G2 USB HID V3 protocol reference |
 | [docs/HP_PRIME_PPL_AGENT_GUIDE.md](docs/HP_PRIME_PPL_AGENT_GUIDE.md) | HP Prime PPL language & compiler rules guide |
-| [docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md](docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md) | HP Prime hardware, keyboard, apps, and functions guide |
-| [docs/HP_Prime_User_Guide_EN.pdf](docs/HP_Prime_User_Guide_EN.pdf) | Official HP Prime User Guide (English PDF) |
+| [docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md](docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md) | HP Prime hardware, keyboard, apps, and functions guide (if you download the official HP Prime User Guide PDF locally, `docs/HP_Prime_User_Guide_EN.pdf` is gitignored) |
 | [tools/decode_pcap.py](tools/decode_pcap.py) | Standalone USBPcap HID interrupt parser and `zlib` inspector |
 | [tools/emu_driver.py](tools/emu_driver.py) | Headless Windows `HPPrime.exe` automation CLI (`load` via ~1s Qt clipboard paste/`--no-paste`, `run` via digit `1..9` `CHOOSE` keys, `eval`, LCD polling, `0-x` negative `INPUT`, auto-`Info` capture) |
 | [tools/test_ppl_syntax.py](tools/test_ppl_syntax.py) | HP Prime G2 static PPL linter, CAS runtime rule checker, and AST parser |
@@ -201,7 +226,7 @@ with HPPrimeG2() as calc:
 
 The full wire specification is documented in [docs/protocol.md](docs/protocol.md). Key findings from USBPcap analysis:
 
-1. **HID Reports:** Interrupt OUT (`0x02`) and IN (`0x81`) use fixed **1024-byte** reports with no Report ID byte on the USB wire. On Windows `hidapi`, `write()` expects a leading `0x00` Report ID byte (1025 bytes passed to `hid.device.write()`), which Windows strips before transmitting the 1024-byte report.
+1. **HID Reports:** Interrupt OUT (`0x02`) and IN (`0x81`) use fixed **1024-byte** reports with no Report ID byte on the USB wire. Across Windows, Linux, and macOS via `hidapi`, `write()` expects a leading `0x00` Report ID byte (1025 bytes passed to `hid.device.write()`) for devices without Report IDs, which the OS/HID layer strips before transmitting the 1024-byte report.
 2. **Handshake:** `0xFA` (device info) → `0xEC` (transport reset, `host_seq = 0`) → `0xFD` (`fd 01 00 00 00 01 03`, repeated once if needed until calculator replies `fd 03 ...`).
 3. **V3 Framing:**
    - First chunk (`0x01`): `01 <seq:u32le> <msg_len:u32le> <payload[:1015]>`
@@ -246,6 +271,15 @@ Offline tests validate CRC-16 calculation, V3 chunking, `zlib` round-tripping, a
 
 ## Troubleshooting
 
-- **`Unable to open HP Prime G2 HID device`:** Close **HP Connectivity Kit** (and any background updater/monitor holding the HID handle) and unplug/replug if needed.
+- **`Unable to open HP Prime G2 HID device`:**
+  - **Windows:** Close **HP Connectivity Kit** (and any background updater/monitor holding the HID handle) and unplug/replug if needed.
+  - **Linux:** Ensure no other process is claiming the device and add the `/etc/udev/rules.d/99-hp-prime.rules` rule shown in [Linux & macOS USB HID Permissions](#linux--macos-usb-hid-permissions).
+  - **macOS:** Close **HP Connectivity Kit** and grant **Input Monitoring** permission to your terminal/IDE in System Settings → Privacy & Security → Input Monitoring.
 - **`HP Prime G2 (VID=0x03F0, PID=0x2441) not found`:** Confirm the calculator is powered on and awake; older G1 hardware revisions use different PIDs (`0x0441` / `0x1541`) and 64-byte packet framing, which this tool does not target.
 - **Case-sensitive `pull`:** Remember `hpprime send myprog.ppl` creates `myprog` on the calculator unless `--name MYPROG` is passed, and `hpprime pull` matches the exact name shown in `hpprime list`.
+
+---
+
+## License
+
+MIT — see [LICENSE](LICENSE).

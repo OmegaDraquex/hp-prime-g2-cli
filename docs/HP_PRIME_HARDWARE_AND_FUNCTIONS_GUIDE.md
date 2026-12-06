@@ -142,4 +142,4 @@ The **Toolbox key** gives access to hundreds of commands organized across four m
 * **Shift + Esc:** Complete screen reset/clear.
 * **Tap Battery / Clock Icon:** Quick Settings slider for brightness, volume, and date/time.
 
-*(For the complete 761-page unabridged manual with step-by-step mathematical proofs and examples, refer to HP_Prime_User_Guide_EN.pdf in this directory).*
+*(For the complete 761-page unabridged manual with step-by-step mathematical proofs and examples, consult the official HP Prime Graphing Calculator User Guide from HP — optionally saved locally at `docs/HP_Prime_User_Guide_EN.pdf`, which is gitignored).*
