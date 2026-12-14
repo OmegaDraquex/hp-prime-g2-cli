@@ -12,7 +12,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.10", "3.12", "3.13"]
 
     steps:
       - uses: actions/checkout@v4
@@ -33,7 +33,9 @@ jobs:
       - name: Run offline unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Run static PPL syntax linter on examples
+      - name: Verify offline CLI & tests without hidapi
         run: |
-          python tools/test_ppl_syntax.py examples/clitest.ppl
-          python tools/test_ppl_syntax.py examples/clitest_big.ppl
+          python -c "import sys, unittest; sys.modules['hid'] = None; res = unittest.TextTestRunner(verbosity=1).run(unittest.defaultTestLoader.discover('tests')); sys.exit(0 if res.wasSuccessful() else 1)"
+
+      - name: Run unified PPL check on examples
+        run: hpprime check examples/clitest.ppl examples/clitest_big.ppl --json
