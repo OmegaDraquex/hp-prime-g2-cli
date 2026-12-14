@@ -169,6 +169,7 @@ class TestCLICommands(unittest.TestCase):
             "type",
             "eval",
             "run",
+            "check",
             "compare",
             "lint",
             "doctor",

@@ -11,9 +11,12 @@ try:
 except ImportError:  # pragma: no cover - optional [emu] extra
     Image = None
 
+from hpprime import interp, screen_text
+from hpprime.lint import validate_ppl
 from tools.emu_driver import (
     build_arg_parser,
     compact_ppl_lines,
+    extract_emu_lcd_text,
     format_numeric_input,
     has_error_icon,
     install_to_emulator,
@@ -22,7 +25,6 @@ from tools.emu_driver import (
     pull_matrix_from_emulator,
     resolve_eval_out_path,
 )
-from tools.test_ppl_syntax import Parser, lex, validate_ppl
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLES = ROOT / "examples"
@@ -50,8 +52,9 @@ class TestPPLSyntaxRegression(unittest.TestCase):
                 errs, warns = validate_ppl(src)
                 self.assertEqual(errs, [], f"{ppl_file.name} errors: {errs}")
                 self.assertEqual(warns, [], f"{ppl_file.name} warnings: {warns}")
-                funcs, _ = Parser(lex(src), ppl_file.name).program()
-                self.assertGreaterEqual(len(funcs), 1)
+                m = interp.Machine()
+                m.load(src, ppl_file.name)
+                self.assertGreaterEqual(len(m.funcs), 1)
 
     def test_valid_cas_and_stats_program_passes(self) -> None:
         src = """
@@ -79,9 +82,36 @@ END;
         errs, warns = validate_ppl(src)
         self.assertEqual(errs, [])
         self.assertEqual(warns, [])
-        funcs, _ = Parser(lex(src), "casdemo.ppl").program()
-        self.assertIn("ParseCAS", funcs)
-        self.assertIn("CASDEMO", funcs)
+        m = interp.Machine()
+        m.load(src, "casdemo.ppl")
+        self.assertIn("ParseCAS", m.funcs)
+        self.assertIn("CASDEMO", m.funcs)
+
+    def test_multiline_expressions_and_string_delimiters(self) -> None:
+        src = """
+EXPORT MULTI()
+BEGIN
+  LOCAL s, m, total;
+  s := "escaped \\"(quote)(call) [brack] {brace";
+  m := [
+    [1, 2],
+    [3, 4]
+  ];
+  total := MAX(
+    1,
+    2,
+    SIZE(m)
+  );
+  RETURN total;
+END;
+"""
+        errs, warns = validate_ppl(src)
+        self.assertEqual(errs, [])
+        self.assertEqual(warns, [])
+
+        bad = "EXPORT BAD()\nBEGIN\n  LOCAL x;\n  x := MAX(\n    1, 2;\nEND;\n"
+        errs_bad, _ = validate_ppl(bad)
+        self.assertTrue(any("Unbalanced parentheses" in e for e in errs_bad), errs_bad)
 
     def test_core_compiler_rules_trigger(self) -> None:
         _assert_rule(
@@ -283,9 +313,31 @@ END;
         self.assertTrue(args_run.confirm_input)
         self.assertTrue(args_run.no_capture_info)
 
-        args_eval = parser.parse_args(["eval", "1+1", "--out", "_emu_out"])
+        args_eval = parser.parse_args(["eval", "1+1", "--out", "_emu_out", "--json"])
         self.assertEqual(args_eval.cmd, "eval")
         self.assertEqual(args_eval.out, Path("_emu_out"))
+        self.assertTrue(args_eval.json)
+
+        args_load_json = parser.parse_args(["load", "foo.ppl", "--json"])
+        self.assertTrue(args_load_json.json)
+        args_run_json = parser.parse_args(["run", "MYPROG", "--json"])
+        self.assertTrue(args_run_json.json)
+
+        if Image is not None:
+            import io
+
+            lcd_png = screen_text.make_fixture_screen(
+                title="Home",
+                history=["ADD1(4)", "5"],
+                softkeys=["Edit", "", "", "", "", "OK"],
+            )
+            lcd_img = Image.open(io.BytesIO(lcd_png))
+            # Embed 2x-scaled 640x480 LCD into a 676x1556 emulator window inside LCD_CROP_TOP..BOTTOM
+            scaled = lcd_img.resize((676, 565), getattr(getattr(Image, "Resampling", Image), "NEAREST"))
+            canvas = Image.new("RGBA", (676, 1556), (255, 255, 255, 255))
+            canvas.paste(scaled, (0, 115))
+            ocr = extract_emu_lcd_text(canvas)
+            self.assertEqual(ocr["history"], ["ADD1(4)", "5"])
 
         args_inst = parser.parse_args(["install", "demo.hpprgm", "--force"])
         self.assertEqual(args_inst.cmd, "install")

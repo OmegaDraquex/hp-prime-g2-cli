@@ -6,7 +6,7 @@ from decimal import Decimal
 import unittest
 from unittest.mock import MagicMock
 
-from hpprime import eval_usb, interp, lint, numbers
+from hpprime import eval_usb, interp, lint, numbers, screen_text
 from hpprime.files import TYPE_MATRIX, decode_f7_message, encode_f7_object
 
 
@@ -117,6 +117,39 @@ class TestClosedLoopUSBEval(unittest.TestCase):
         calc.type_text.assert_called_once_with("HPQEVAL", press_enter=True)
         calc.delete_ppl.assert_called_once_with("HPQEVAL")
         calc.send_object.assert_called_once_with(TYPE_MATRIX, "M9", prior_mat_bytes)
+
+    def test_eval_polls_without_repeated_connect_and_captures_ocr_on_timeout(self) -> None:
+        nonce = 135790
+        eval_mat_bytes = numbers.write_hpmat([[float(nonce), 1.0, 1.0, float(ord("7"))]])
+        eval_mat_obj = decode_f7_message(encode_f7_object(TYPE_MATRIX, "M9", eval_mat_bytes, compress=False))
+
+        calc = MagicMock()
+        calc.list_objects.side_effect = [
+            [],  # initial
+            [],  # poll 1 (missing)
+            [],  # poll 2 (missing)
+            [eval_mat_obj],  # poll 3 (ready)
+        ]
+        res = eval_usb.eval_on_device(calc, "3+4", mat=9, nonce=nonce, poll_interval=0.0, timeout_s=2.0)
+        self.assertEqual(res.value, 7)
+        # connect called for: initial, once after type_text, once in finally (NOT once per poll)
+        self.assertEqual(calc.connect.call_count, 3)
+
+        # Timeout captures LCD OCR into EvalTimeoutError.screen_text
+        err_png = screen_text.make_fixture_screen(
+            title="Home",
+            dialog_title="Error",
+            dialog_lines=["Syntax Error"],
+            softkeys=["", "", "", "", "", "OK"],
+        )
+        calc_to = MagicMock()
+        calc_to.list_objects.return_value = []
+        calc_to.capture_screen_png.return_value = (320, 240, err_png)
+        with self.assertRaises(eval_usb.EvalTimeoutError) as ctx:
+            eval_usb.eval_on_device(calc_to, "BAD(", mat=9, nonce=nonce, poll_interval=0.0, timeout_s=0.01)
+        self.assertIsNotNone(ctx.exception.screen_text)
+        assert ctx.exception.screen_text is not None
+        self.assertIsNotNone(ctx.exception.screen_text["syntax_error"])
 
 
 if __name__ == "__main__":

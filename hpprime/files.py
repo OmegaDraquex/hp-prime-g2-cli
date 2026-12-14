@@ -11,6 +11,7 @@ import struct
 import zlib
 
 from hpprime import numbers
+from hpprime._utils import safe_object_name
 from hpprime.crc import compute_v3_object_crc, verify_f7_raw
 
 TYPE_SETTINGS = 0x00
@@ -453,15 +454,22 @@ def load_hpappdir_for_wire(folder: Path, *, name: str | None = None) -> PrimeApp
 
 def write_hpappdir_from_wire(app: PrimeAppObject, out_dir: Path) -> Path:
     """Materialize a parsed `PrimeAppObject` into `<out_dir>/<name>.hpappdir/`."""
-    dest = out_dir / f"{app.name}.hpappdir"
+    safe_app = safe_object_name(app.name)
+    out_root = out_dir.resolve()
+    dest = (out_root / f"{safe_app}.hpappdir").resolve()
+    if not dest.is_relative_to(out_root):
+        raise ValueError(f"Unsafe app destination outside {out_dir}: {dest}")
     dest.mkdir(parents=True, exist_ok=True)
     if app.header:
-        (dest / f"{app.name}.hpapp").write_bytes(app.header)
+        (dest / f"{safe_app}.hpapp").write_bytes(app.header)
     note_bytes = app.note_raw if app.note_raw else (app.note.encode("utf-16le") + b"\x00\x00")
-    (dest / f"{app.name}.hpappnote").write_bytes(note_bytes)
+    (dest / f"{safe_app}.hpappnote").write_bytes(note_bytes)
     for entry in app.files:
-        safe_rel = Path(entry.name).name
-        (dest / safe_rel).write_bytes(entry.data)
+        safe_rel = safe_object_name(Path(entry.name).name)
+        entry_dest = (dest / safe_rel).resolve()
+        if not entry_dest.is_relative_to(dest):
+            raise ValueError(f"Unsafe app entry path outside {dest}: {entry.name!r}")
+        entry_dest.write_bytes(entry.data)
     return dest
 
 

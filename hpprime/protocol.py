@@ -8,14 +8,32 @@ from dataclasses import dataclass
 import struct
 import sys
 import time
-
-import hid
+from typing import Any
 
 from hpprime.errors import (
     USBDeviceBusyError,
     USBDeviceNotFoundError,
+    USBHIDMissingError,
     USBUpdateModeError,
 )
+
+hid: Any = None
+
+
+def _get_hid() -> Any:
+    """Lazily import hidapi (`hid`) so offline CLI/MCP/tests run without USB drivers."""
+    global hid
+    if hid is not None:
+        return hid
+    try:
+        import hid as _hid  # noqa: PLC0415
+    except ImportError as exc:
+        raise USBHIDMissingError(
+            "Python package 'hidapi' (import hid) is not installed. "
+            "Install it with: pip install hidapi"
+        ) from exc
+    hid = _hid
+    return hid
 from hpprime.files import (
     TYPE_LIST,
     TYPE_MATRIX,
@@ -113,7 +131,7 @@ class HPPrimeG2:
     REPORT_SIZE = 1024
 
     def __init__(self) -> None:
-        self._dev: hid.device | None = None
+        self._dev: Any = None
         self._host_seq = 0
         self._last_calc_seq = 0
         self._rx_queue: deque[bytes] = deque()
@@ -127,9 +145,10 @@ class HPPrimeG2:
 
     def open(self) -> None:
         """Open the USB HID handle to the connected HP Prime G2."""
-        devices = hid.enumerate(self.VID, self.PID)
+        hid_mod = _get_hid()
+        devices = hid_mod.enumerate(self.VID, self.PID)
         if not devices:
-            update_devices = hid.enumerate(self.VID, self.PID_UPDATE)
+            update_devices = hid_mod.enumerate(self.VID, self.PID_UPDATE)
             if update_devices:
                 raise USBUpdateModeError(
                     "HP Prime G2 detected in firmware-update/recovery mode "
@@ -142,7 +161,7 @@ class HPPrimeG2:
                 "Check the USB cable and make sure the calculator is awake."
             )
 
-        dev = hid.device()
+        dev = hid_mod.device()
         try:
             dev.open_path(devices[0]["path"])
         except OSError as exc:
@@ -160,7 +179,7 @@ class HPPrimeG2:
             finally:
                 self._dev = None
 
-    def _require_dev(self) -> hid.device:
+    def _require_dev(self) -> Any:
         if self._dev is None:
             raise RuntimeError("HID device is not open")
         return self._dev
@@ -311,8 +330,16 @@ class HPPrimeG2:
         num_chunks = 1 if msg_len <= 1015 else 1 + ((msg_len - 1015 + 1022) // 1023)
 
         for expected_chunk_id in range(2, num_chunks + 1):
-            remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
-            cont = self._next_packet(remaining_ms)
+            while True:
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000))
+                cont = self._next_packet(remaining_ms)
+                if cont[:2] == b"\xfe\x01":
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out waiting for chunk {expected_chunk_id} of seq={calc_seq}"
+                        )
+                    continue
+                break
             if cont[0] != expected_chunk_id:
                 raise RuntimeError(
                     f"Out-of-order chunk {cont[0]} (expected {expected_chunk_id}) for seq={calc_seq}"

@@ -10,10 +10,11 @@ from unittest.mock import MagicMock, patch
 
 from click.testing import CliRunner
 
-from hpprime import doctor, eval_usb, numbers
+from hpprime import doctor, eval_usb, numbers, screen_text
 from hpprime.cli import main
 from hpprime.errors import EXIT_ERROR, EXIT_LINT, EXIT_OK, EXIT_USB, USBDeviceNotFoundError, USBUpdateModeError
 from hpprime.files import TYPE_PROGRAM, decode_f7_message, encode_ppl_program
+import hpprime.protocol as protocol_mod
 from hpprime.protocol import DeviceInfo, HPPrimeG2
 
 
@@ -73,13 +74,47 @@ class TestCLIJsonAndExitCodes(unittest.TestCase):
             self.assertFalse(d_send_lint["ok"])
             self.assertEqual(d_send_lint["error_type"], "lint_error")
 
+            # Unified check command
+            r_chk_ok = runner.invoke(main, ["check", str(ok_ppl), "--call", "ADD1(4)", "--json"])
+            self.assertEqual(r_chk_ok.exit_code, EXIT_OK, r_chk_ok.stderr)
+            d_chk_ok = json.loads(r_chk_ok.stdout)
+            self.assertTrue(d_chk_ok["ok"])
+            self.assertEqual(d_chk_ok["results"][0]["value"], 5.0)
+
+            r_chk_bad = runner.invoke(main, ["check", str(bad_ppl), "--call", "ADD1(4)", "--json"])
+            self.assertEqual(r_chk_bad.exit_code, EXIT_LINT)
+            d_chk_bad = json.loads(r_chk_bad.stdout)
+            self.assertFalse(d_chk_bad["ok"])
+            self.assertGreater(d_chk_bad["total_errors"], 0)
+            self.assertEqual(d_chk_bad["results"], [])
+
+            r_chk_rt = runner.invoke(main, ["check", str(ok_ppl), "--call", "1/0", "--json"])
+            self.assertEqual(r_chk_rt.exit_code, EXIT_ERROR)
+            self.assertFalse(json.loads(r_chk_rt.stdout)["ok"])
+
+            # lint omits warning strings when errors > 0 unless --all-warnings is passed
+            warn_and_err = root / "warn_err.ppl"
+            warn_and_err.write_text(
+                "EXPORT M0 := [[1]];\nEXPORT BAD()\nBEGIN\n  IF 1 THEN PRINT(1); ENDIF;\nEND;\n",
+                encoding="utf-8",
+            )
+            r_lint_compact = runner.invoke(main, ["lint", str(warn_and_err), "--json"])
+            self.assertEqual(r_lint_compact.exit_code, EXIT_LINT)
+            d_compact = json.loads(r_lint_compact.stdout)
+            self.assertGreater(d_compact["total_warnings"], 0)
+            self.assertEqual(d_compact["files"][0]["warnings"], [])
+
+            r_lint_all = runner.invoke(main, ["lint", str(warn_and_err), "--all-warnings", "--json"])
+            self.assertEqual(r_lint_all.exit_code, EXIT_LINT)
+            self.assertGreater(len(json.loads(r_lint_all.stdout)["files"][0]["warnings"]), 0)
+
     def test_usb_exit_code_3_and_update_mode_detection(self) -> None:
         runner = CliRunner()
-        with patch("hpprime.protocol.hid.enumerate") as mock_enum:
-            # No OS device (0x2441), but update-mode device (0x2541) present
-            mock_enum.side_effect = lambda vid, pid: (
-                [{"path": b"fake-update"}] if pid == HPPrimeG2.PID_UPDATE else []
-            )
+        fake_hid_update = MagicMock()
+        fake_hid_update.enumerate.side_effect = lambda vid, pid: (
+            [{"path": b"fake-update"}] if pid == HPPrimeG2.PID_UPDATE else []
+        )
+        with patch.object(protocol_mod, "hid", fake_hid_update), patch.dict("sys.modules", {"hid": fake_hid_update}):
             with self.assertRaises(USBUpdateModeError):
                 HPPrimeG2().open()
 
@@ -102,7 +137,9 @@ class TestCLIJsonAndExitCodes(unittest.TestCase):
             self.assertEqual(r_doc_txt.exit_code, EXIT_OK)
             self.assertIn("0x2541", r_doc_txt.stdout)
 
-        with patch("hpprime.protocol.hid.enumerate", return_value=[]):
+        fake_hid_none = MagicMock()
+        fake_hid_none.enumerate.return_value = []
+        with patch.object(protocol_mod, "hid", fake_hid_none), patch.dict("sys.modules", {"hid": fake_hid_none}):
             with self.assertRaises(USBDeviceNotFoundError):
                 HPPrimeG2().open()
             r_list_missing = runner.invoke(main, ["list", "--json"])
@@ -111,11 +148,12 @@ class TestCLIJsonAndExitCodes(unittest.TestCase):
 
     def test_mocked_usb_commands_json(self) -> None:
         runner = CliRunner()
-        obj = decode_f7_message(encode_ppl_program("DEMO", "EXPORT DEMO() BEGIN RETURN 7; END;", compress=False))
+        demo_src = "EXPORT DEMO()\nBEGIN\n  RETURN 7;\nEND;\n"
+        obj = decode_f7_message(encode_ppl_program("DEMO", demo_src, compress=False))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ppl = root / "DEMO.ppl"
-            ppl.write_text("EXPORT DEMO() BEGIN RETURN 7; END;\n", encoding="utf-8")
+            ppl.write_text(demo_src, encoding="utf-8")
             mat_p = root / "M9.hpmat"
             mat_p.write_bytes(numbers.write_hpmat([[1.0, 7.0]]))
 
@@ -159,6 +197,28 @@ class TestCLIJsonAndExitCodes(unittest.TestCase):
                 r_eval = runner.invoke(main, ["eval", "1+2", "--json"])
                 self.assertEqual(r_eval.exit_code, EXIT_OK)
                 self.assertEqual(json.loads(r_eval.stdout)["value"], 3)
+
+                r_send_eval = runner.invoke(
+                    main, ["send", str(ppl), "--lint", "--verify", "--no-backup", "--eval", "DEMO()", "--json"]
+                )
+                self.assertEqual(r_send_eval.exit_code, EXIT_OK)
+                d_send_eval = json.loads(r_send_eval.stdout)
+                self.assertTrue(d_send_eval["ok"])
+                self.assertTrue(d_send_eval["verified"])
+                self.assertEqual(d_send_eval["eval"]["value"], 3)
+
+            with patch("hpprime.cli.HPPrimeG2", return_value=calc), patch(
+                "hpprime.eval_usb.eval_on_device",
+                side_effect=eval_usb.EvalTimeoutError(
+                    "Timed out",
+                    screen_text={"syntax_error": {"line": 2}},
+                ),
+            ):
+                r_eval_to = runner.invoke(main, ["eval", "BAD(", "--json"])
+                self.assertEqual(r_eval_to.exit_code, EXIT_ERROR)
+                d_to = json.loads(r_eval_to.stdout)
+                self.assertEqual(d_to["error_type"], "eval_timeout")
+                self.assertEqual(d_to["screen_text"]["syntax_error"]["line"], 2)
 
 
 if __name__ == "__main__":

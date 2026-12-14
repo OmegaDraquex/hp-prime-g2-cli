@@ -30,3 +30,9 @@ class USBUpdateModeError(USBDeviceError):
     """Raised when the HP Prime G2 is connected in firmware-update/recovery mode (PID=0x2541)."""
 
     error_type = "usb_update_mode"
+
+
+class USBHIDMissingError(USBDeviceError):
+    """Raised when hidapi (`import hid`) is not installed."""
+
+    error_type = "usb_hid_missing"

@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 
+from hpprime._utils import split_top_level
+
 BANNED_KEYWORDS = {
     "ELSEIF",
     "ELIF",
@@ -208,24 +210,30 @@ HOOKS = {
 }
 
 
-def _split_top_level_args(args_str: str) -> list[str]:
-    depth = 0
-    args: list[str] = []
-    cur: list[str] = []
-    for c in args_str:
-        if c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        if c == "," and depth == 0:
-            args.append("".join(cur).strip())
-            cur = []
-        else:
-            cur.append(c)
-    tail = "".join(cur).strip()
-    if tail or args:
-        args.append(tail)
-    return args
+def _mask_string_literals(line: str, placeholder: str = "") -> str:
+    """Replace contents of double-quoted string literals (handling \\\" and \"\")."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] != '"':
+            out.append(line[i])
+            i += 1
+            continue
+        i += 1
+        while i < n:
+            if line[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if line[i] == '"':
+                if i + 1 < n and line[i + 1] == '"':
+                    i += 2
+                    continue
+                i += 1
+                break
+            i += 1
+        out.append(f'"{placeholder}"')
+    return "".join(out)
 
 
 def _extract_call_args(line: str, open_paren_idx: int) -> str | None:
@@ -413,6 +421,7 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
     warnings: list[str] = []
 
     block_stack: list[tuple[str, int]] = []
+    delim_stack: list[tuple[str, int]] = []
     defined_funcs: set[str] = set()
     declared_forwards: dict[str, int] = {}
     defined_globals: set[str] = set()
@@ -432,8 +441,8 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
     for line in lines:
         no_comment = _strip_line_comment(line)
         raw_no_comment_lines.append(no_comment)
-        clean_lines.append(re.sub(r'"[^"]*"', '""', no_comment))
-        str_masked_lines.append(re.sub(r'"[^"]*"', '"__STR__"', no_comment))
+        clean_lines.append(_mask_string_literals(no_comment, ""))
+        str_masked_lines.append(_mask_string_literals(no_comment, "__STR__"))
 
     in_func = False
     seen_code_in_func = False
@@ -529,7 +538,9 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
                 export_body = re.sub(r"^EXPORT\s+", "", stripped, flags=re.I)
                 if ";" in export_body:
                     export_body = export_body.split(";", 1)[0]
-                export_items = [it for it in _split_top_level_args(export_body) if it]
+                export_items = [
+                    it for it in split_top_level(export_body, keep_empty_tail=True) if it
+                ]
                 if len(export_items) >= 9:
                     errors.append(
                         f"Line {line_num}: [export-limit] {len(export_items)} variables in one EXPORT (max 8) [ppl.export-initialised, G2]"
@@ -597,7 +608,7 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
             continue
 
         # 5. Check index-call: e.g. FUNC(...)(...)
-        if re.search(r"\)\s*\(", stripped):
+        if re.search(r"\)\s*\(", _mask_string_literals(stripped)):
             errors.append(
                 f"Line {line_num}: [index-call] Cannot index the result of a call directly [ppl.index-call, G2]"
             )
@@ -612,7 +623,7 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
         if "TEXTOUT_P" in stripped.upper():
             m_to = re.search(r"TEXTOUT_P\s*\((.*)\)\s*;", stripped, re.I)
             if m_to:
-                args = _split_top_level_args(m_to.group(1))
+                args = split_top_level(m_to.group(1), keep_empty_tail=True)
                 if len(args) < 6:
                     warnings.append(
                         f"Line {line_num}: [textout-width] TEXTOUT_P has {len(args)} args; pass explicit width [interface.textout-width, G2]"
@@ -627,7 +638,7 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
         for m_mid in re.finditer(r"(?<![A-Za-z0-9_\.])\bMID\s*\(", stripped, re.I):
             args_str = _extract_call_args(stripped, m_mid.end() - 1)
             if args_str is not None:
-                mid_args = _split_top_level_args(args_str)
+                mid_args = split_top_level(args_str, keep_empty_tail=True)
                 if len(mid_args) >= 2 and mid_args[1].strip() == "0":
                     errors.append(
                         f"Line {line_num}: [one-based] MID start index 0 fails (strings are 1-based) [ppl.one-based, G2]"
@@ -659,7 +670,7 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
             args_str = _extract_call_args(stripped, m_draw.end() - 1)
             if args_str is None:
                 continue
-            dargs = _split_top_level_args(args_str)
+            dargs = split_top_level(args_str, keep_empty_tail=True)
             coord_args = [
                 a
                 for a in dargs
@@ -771,13 +782,28 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
                     seen_code_in_func = True
             i += 1
 
-        # 10. Balanced delimiters per line
-        if stripped.count("(") != stripped.count(")"):
-            errors.append(f"Line {line_num}: Unbalanced parentheses")
-        if stripped.count("[") != stripped.count("]"):
-            errors.append(f"Line {line_num}: Unbalanced brackets")
-        if stripped.count("{") != stripped.count("}"):
-            errors.append(f"Line {line_num}: Unbalanced braces")
+        # 10. Balanced delimiters across lines (string literals already masked)
+        _delim_pairs = {"(": ")", "[": "]", "{": "}"}
+        _delim_names = {
+            "(": "parentheses",
+            ")": "parentheses",
+            "[": "brackets",
+            "]": "brackets",
+            "{": "braces",
+            "}": "braces",
+        }
+        for ch in _mask_string_literals(stripped):
+            if ch in _delim_pairs:
+                delim_stack.append((ch, line_num))
+            elif ch in (")", "]", "}"):
+                if not delim_stack or _delim_pairs[delim_stack[-1][0]] != ch:
+                    errors.append(f"Line {line_num}: Unbalanced {_delim_names[ch]}")
+                else:
+                    delim_stack.pop()
+
+    _unclosed_names = {"(": "parentheses", "[": "brackets", "{": "braces"}
+    for opener, open_line in delim_stack:
+        errors.append(f"Line {open_line}: Unbalanced {_unclosed_names[opener]}")
 
     for fwd_name, fwd_line in declared_forwards.items():
         if fwd_name not in defined_funcs:

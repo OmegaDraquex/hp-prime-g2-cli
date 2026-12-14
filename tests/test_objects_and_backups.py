@@ -62,6 +62,13 @@ class TestExtendedObjectsAndBackups(unittest.TestCase):
             self.assertTrue((out_dir / "MYAPP.hpapp").is_file())
             self.assertTrue((out_dir / "MYAPP.hpappprgm").is_file())
 
+            # Path traversal names must be rejected
+            for bad_name in ("../escape", "sub/dir", "..\\win", "..", "."):
+                parsed_bad = parse_hpapp_body("MYAPP", decoded.body)
+                parsed_bad.name = bad_name
+                with self.assertRaises(ValueError):
+                    write_hpappdir_from_wire(parsed_bad, root / "pulled")
+
         # Matrix 0x04
         hpmat = numbers.write_hpmat([[1.5, -2.25], [3.0, 4.0]])
         m_obj = decode_f7_message(encode_matrix_object("M1", hpmat, compress=False))

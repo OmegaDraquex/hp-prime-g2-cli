@@ -4,8 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 import struct
+import sys
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
+from hpprime.errors import USBHIDMissingError
 from hpprime.files import (
     TYPE_PROGRAM,
     decode_f7_message,
@@ -13,7 +17,8 @@ from hpprime.files import (
     encode_delete_object,
     encode_ppl_program,
 )
-from hpprime.protocol import _hid_open_hint, chunk_v3_message
+import hpprime.protocol as protocol_mod
+from hpprime.protocol import HPPrimeG2, _hid_open_hint, chunk_v3_message
 from tools.decode_pcap import parse_pcap_usb_hid
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -175,6 +180,31 @@ class TestProtocolOffline(unittest.TestCase):
         self.assertIn("udev", _hid_open_hint("linux"))
         self.assertIn("Input Monitoring", _hid_open_hint("darwin"))
         self.assertIn("permissions", _hid_open_hint("freebsd"))
+
+    def test_recv_message_tolerates_stray_ack_between_chunks(self) -> None:
+        payload = b"Z" * 1500
+        chunks = chunk_v3_message(3, payload)
+        self.assertEqual(len(chunks), 2)
+        stray_ack = (b"\xfe\x01" + struct.pack("<HII", 1, 1015, 1)).ljust(1024, b"\x00")
+        rx = [chunks[0], stray_ack, chunks[1]]
+        tx: list[bytes] = []
+
+        calc = HPPrimeG2()
+        calc._dev = SimpleNamespace(
+            read=lambda _sz, _to: rx.pop(0) if rx else b"",
+            write=lambda data: tx.append(bytes(data)) or len(data),
+            close=lambda: None,
+        )
+        got = calc.recv_message(timeout_ms=1000)
+        self.assertEqual(got, payload)
+        self.assertEqual(len(tx), 1)
+        self.assertEqual(tx[0][1:3], b"\xfe\x01")
+
+    def test_lazy_hid_missing_raises_usb_hid_missing_error(self) -> None:
+        with patch.object(protocol_mod, "hid", None), patch.dict(sys.modules, {"hid": None}):
+            with self.assertRaises(USBHIDMissingError) as ctx:
+                HPPrimeG2().open()
+            self.assertEqual(ctx.exception.error_type, "usb_hid_missing")
 
 
 if __name__ == "__main__":

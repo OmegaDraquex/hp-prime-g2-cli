@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -25,6 +27,12 @@ import subprocess
 import sys
 import time
 from typing import Iterable, Sequence
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from hpprime import screen_text
 
 DEFAULT_EXE = Path(r"C:\Program Files\HP\HP Prime Virtual Calculator\HPPrime.exe")
 DEFAULT_CALC_DIR = Path.home() / "Documents" / "HP Prime" / "Calculators" / "Prime"
@@ -210,6 +218,22 @@ def find_program_row_y(image, prog_name: str) -> int | None:
     """Estimate client Y for row 2 (`CATALOG_ROW_2[1]`) when program exists; fallback row 2."""
     # Row 1 is the active App (~175..215), Row 2 is first user program (~225..260).
     return CATALOG_ROW_2[1]
+
+
+def extract_emu_lcd_text(image) -> dict[str, object]:
+    """Crop the emulator LCD region, downsample to 320x240, and run deterministic LCD OCR."""
+    from PIL import Image
+
+    w, h = image.size
+    if (w, h) != (320, 240):
+        cropped = image.crop((0, min(LCD_CROP_TOP, h), w, min(LCD_CROP_BOTTOM, h)))
+        resample = getattr(getattr(Image, "Resampling", Image), "NEAREST")
+        lcd_img = cropped.convert("RGB").resize((320, 240), resample=resample)
+    else:
+        lcd_img = image.convert("RGB")
+    buf = io.BytesIO()
+    lcd_img.save(buf, format="PNG")
+    return screen_text.extract_screen_text(buf.getvalue()).to_dict()
 
 
 def _win32():
@@ -816,6 +840,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_load.add_argument("--no-fresh", action="store_true", help="Reuse existing .hpprgm instead of deleting")
     p_load.add_argument("--no-paste", action="store_true", help="Force slower WM_CHAR streaming instead of Qt clipboard paste")
     p_load.add_argument("--out", type=Path, default=Path("_emu_out"))
+    p_load.add_argument("--json", action="store_true", help="Emit OCR JSON result to stdout")
 
     p_run = sub.add_parser("run", help="Run a program in HPPrime.exe and capture output")
     p_run.add_argument("name", help="Program name in Program Catalog")
@@ -824,10 +849,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--wait", type=float, default=5.0, help="Seconds to wait for execution")
     p_run.add_argument("--no-capture-info", action="store_true", help="Skip clicking Info on runtime error dialogs")
     p_run.add_argument("--out", type=Path, default=Path("_emu_out"))
+    p_run.add_argument("--json", action="store_true", help="Emit OCR JSON result to stdout")
 
     p_eval = sub.add_parser("eval", help="Evaluate an expression on the Home screen")
     p_eval.add_argument("expr")
     p_eval.add_argument("--out", type=Path, default=Path("_emu_out/home_eval.png"))
+    p_eval.add_argument("--json", action="store_true", help="Emit OCR JSON result to stdout")
 
     p_install = sub.add_parser(
         "install",
@@ -881,6 +908,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_dir=args.out,
                 use_paste=not args.no_paste,
             )
+            if args.json:
+                from PIL import Image
+
+                check_png = args.out / "check.png"
+                target_png = check_png if check_png.is_file() else err_png
+                ocr = extract_emu_lcd_text(Image.open(target_png)) if target_png and target_png.is_file() else None
+                print(
+                    json.dumps(
+                        {
+                            "ok": ok,
+                            "name": name,
+                            "screenshot": str(err_png or check_png),
+                            "text": ocr,
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+                return 0 if ok else 1
             if ok:
                 print(f"CHECK PASS: {name} compiled cleanly (screenshots in {args.out})")
                 return 0
@@ -897,6 +942,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 out_dir=args.out,
                 capture_info=not args.no_capture_info,
             )
+            if args.json:
+                from PIL import Image
+
+                ocr = extract_emu_lcd_text(Image.open(path)) if path and path.is_file() else None
+                print(
+                    json.dumps(
+                        {
+                            "ok": ok,
+                            "name": args.name,
+                            "screenshot": str(path) if path else None,
+                            "text": ocr,
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+                return 0 if ok else 1
             if ok:
                 print(f"RUN PASS: output captured at {path}")
                 return 0
@@ -906,6 +967,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.cmd == "eval":
             resolved_out = resolve_eval_out_path(args.out)
             emu.eval_home(args.expr, out_path=resolved_out)
+            if args.json:
+                from PIL import Image
+
+                ocr = extract_emu_lcd_text(Image.open(resolved_out)) if resolved_out.is_file() else None
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "expr": args.expr,
+                            "screenshot": str(resolved_out),
+                            "text": ocr,
+                        },
+                        separators=(",", ":"),
+                    )
+                )
+                return 0
             print(f"EVAL DONE: screenshot saved to {resolved_out}")
             return 0
 

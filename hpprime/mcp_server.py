@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from decimal import Decimal
 import json
 from pathlib import Path
 import sys
 from typing import Any, TextIO
 
-from hpprime import __version__, backup, eval_usb, hpprgm, interp, lint, numbers, screen_text
+from hpprime import __version__, backup, eval_usb, interp, lint, numbers, screen_text
+from hpprime._utils import json_safe, read_source_file
 from hpprime.errors import USBDeviceError
 from hpprime.files import (
     TYPE_APP,
@@ -38,6 +38,38 @@ TOOLS: list[dict[str, Any]] = [
                 "source": {"type": "string", "description": "Inline PPL source code."},
                 "path": {"type": "string", "description": "Path to a .ppl, .txt, or .hpprgm file."},
                 "quiet": {"type": "boolean", "default": False, "description": "Omit warnings from output."},
+                "include_warnings_on_error": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include warning strings even when errors > 0.",
+                },
+            },
+        },
+    },
+    {
+        "name": "check",
+        "description": "Lint, parse-check, and optionally evaluate PPL code in one call.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "List of .ppl/.txt/.hpprgm file paths to check.",
+                },
+                "source": {"type": "string", "description": "Optional inline PPL source to check."},
+                "calls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional PPL expressions/calls to evaluate when lint and parse pass.",
+                },
+                "bcd": {"type": "boolean", "default": True, "description": "Enable 12-digit BCD parity."},
+                "quiet": {"type": "boolean", "default": False, "description": "Omit warnings from output."},
+                "include_warnings_on_error": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include warning strings even when errors > 0.",
+                },
             },
         },
     },
@@ -59,13 +91,18 @@ TOOLS: list[dict[str, Any]] = [
                     "description": "PPL expressions or function calls to evaluate.",
                 },
                 "bcd": {"type": "boolean", "default": True, "description": "Enable 12-digit BCD parity."},
+                "include_symbols": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Include sorted function and global symbol lists in response.",
+                },
             },
             "required": ["calls"],
         },
     },
     {
         "name": "send",
-        "description": "Send a PPL program, .hpappdir/.hpapp, .hpmat, .hplist, or note to a connected HP Prime G2 over USB HID.",
+        "description": "Send a PPL program, .hpappdir/.hpapp, .hpmat, .hplist, or note to a connected HP Prime G2 over USB HID, optionally running an expression via eval.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -78,6 +115,9 @@ TOOLS: list[dict[str, Any]] = [
                 "backup": {"type": "boolean", "default": True, "description": "Save pre-overwrite backup if object exists."},
                 "backup_dir": {"type": "string", "default": ".hpprime_backups", "description": "Directory for pre-overwrite backups."},
                 "compress": {"type": "boolean", "description": "Force zlib compression on or off."},
+                "eval": {"type": "string", "description": "Optional PPL expression to evaluate on hardware after sending."},
+                "eval_mat": {"type": "integer", "default": 9, "minimum": 0, "maximum": 9, "description": "Scratch matrix M0..M9 for eval."},
+                "eval_timeout_seconds": {"type": "number", "default": 8.0, "description": "Execution timeout in seconds for eval."},
             },
         },
     },
@@ -120,39 +160,17 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "screen",
-        "description": "Capture the connected HP Prime G2 screen (or inspect a saved PNG) and optionally extract deterministic LCD text.",
+        "description": "Capture the connected HP Prime G2 screen (or inspect a saved PNG) and extract deterministic LCD text.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "output_path": {"type": "string", "description": "Optional PNG destination path."},
-                "extract_text": {"type": "boolean", "default": False, "description": "Extract text, softkeys, and Syntax Error info."},
+                "extract_text": {"type": "boolean", "default": True, "description": "Extract text, softkeys, and Syntax Error info."},
                 "from_file": {"type": "string", "description": "Inspect an existing local PNG without USB hardware."},
             },
         },
     },
 ]
-
-
-def _json_safe(v: object) -> object:
-    if isinstance(v, Decimal):
-        return float(v) if -307 <= v.adjusted() <= 307 else str(v)
-    if isinstance(v, interp.Matrix):
-        return [[_json_safe(c) for c in row] for row in v.rows]
-    if isinstance(v, list):
-        return [_json_safe(x) for x in v]
-    if isinstance(v, dict):
-        return {str(k): _json_safe(val) for k, val in v.items()}
-    return v
-
-
-def _read_text_or_hpprgm(path: Path) -> str:
-    if path.suffix.lower() == ".hpprgm":
-        text, _, _, _ = hpprgm.read(path.read_bytes())
-        return text
-    raw = path.read_bytes()
-    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return raw.decode("utf-16")
-    return raw.decode("utf-8-sig")
 
 
 class MCPServer:
@@ -193,6 +211,15 @@ class MCPServer:
             try:
                 payload = self._call_tool(str(name), dict(args))
                 is_err = not bool(payload.get("ok", True))
+            except eval_usb.EvalTimeoutError as exc:
+                payload = {
+                    "ok": False,
+                    "error": str(exc),
+                    "error_type": "eval_timeout",
+                }
+                if exc.screen_text is not None:
+                    payload["screen_text"] = exc.screen_text
+                is_err = True
             except USBDeviceError as exc:
                 payload = {"ok": False, "error": str(exc), "error_type": exc.error_type}
                 is_err = True
@@ -203,8 +230,12 @@ class MCPServer:
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps(payload)}],
-                    "structuredContent": payload,
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(payload, separators=(",", ":")),
+                        }
+                    ],
                     "isError": is_err,
                 },
             }
@@ -218,6 +249,8 @@ class MCPServer:
     def _call_tool(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "lint":
             return self._tool_lint(args)
+        if name == "check":
+            return self._tool_check(args)
         if name == "run":
             return self._tool_run(args)
         if name == "send":
@@ -234,6 +267,7 @@ class MCPServer:
 
     def _tool_lint(self, args: dict[str, Any]) -> dict[str, Any]:
         quiet = bool(args.get("quiet", False))
+        include_warns_on_err = bool(args.get("include_warnings_on_error", False))
         source = args.get("source")
         path_str = args.get("path")
         if source is None and path_str is None:
@@ -242,19 +276,100 @@ class MCPServer:
         if source is None:
             p = Path(str(path_str))
             label = str(p)
-            source = _read_text_or_hpprgm(p)
+            source = read_source_file(p)
         errs, warns = lint.validate_ppl(str(source))
+        omit_warns = quiet or (len(errs) > 0 and not include_warns_on_err)
         return {
             "ok": len(errs) == 0,
             "file": label,
             "errors": errs,
-            "warnings": [] if quiet else warns,
+            "warnings": [] if omit_warns else warns,
             "error_count": len(errs),
             "warning_count": len(warns),
         }
 
+    def _tool_check(self, args: dict[str, Any]) -> dict[str, Any]:
+        files = [Path(str(fp)) for fp in (args.get("files") or [])]
+        source_arg = args.get("source")
+        if not files and source_arg is None:
+            raise ValueError("Provide 'files' and/or 'source'")
+
+        use_bcd = bool(args.get("bcd", True))
+        quiet = bool(args.get("quiet", False))
+        include_warns_on_err = bool(args.get("include_warnings_on_error", False))
+
+        machine = interp.Machine(bcd=use_bcd)
+        total_errors = 0
+        total_warnings = 0
+        raw_reports: list[dict[str, Any]] = []
+
+        inputs: list[tuple[str, str]] = [(str(p), read_source_file(p)) for p in files]
+        if source_arg is not None:
+            inputs.append(("<inline>", str(source_arg)))
+
+        for label, src in inputs:
+            errs, warns = lint.validate_ppl(src)
+            all_errs = list(errs)
+            try:
+                machine.load(src, label)
+            except (interp.PPLError, interp.Unsupported) as exc:
+                all_errs.append(f"Parse error: {exc}")
+            total_errors += len(all_errs)
+            total_warnings += len(warns)
+            raw_reports.append(
+                {
+                    "file": label,
+                    "errors": all_errs,
+                    "warnings": warns,
+                    "error_count": len(all_errs),
+                    "warning_count": len(warns),
+                }
+            )
+
+        omit_warns = quiet or (total_errors > 0 and not include_warns_on_err)
+        file_reports = [
+            {
+                "file": rep["file"],
+                "errors": rep["errors"],
+                "warnings": [] if omit_warns else rep["warnings"],
+                "error_count": rep["error_count"],
+                "warning_count": rep["warning_count"],
+            }
+            for rep in raw_reports
+        ]
+
+        if total_errors > 0:
+            return {
+                "ok": False,
+                "bcd": use_bcd,
+                "files": file_reports,
+                "total_errors": total_errors,
+                "total_warnings": total_warnings,
+                "results": [],
+            }
+
+        results: list[dict[str, Any]] = []
+        for expr in args.get("calls") or []:
+            val = interp.evaluate_expression(machine, str(expr))
+            results.append(
+                {
+                    "expr": str(expr),
+                    "value": json_safe(val),
+                    "formatted": interp.format_value(val),
+                }
+            )
+        return {
+            "ok": True,
+            "bcd": use_bcd,
+            "files": file_reports,
+            "total_errors": 0,
+            "total_warnings": total_warnings,
+            "results": results,
+        }
+
     def _tool_run(self, args: dict[str, Any]) -> dict[str, Any]:
         use_bcd = bool(args.get("bcd", True))
+        include_symbols = bool(args.get("include_symbols", False))
         machine = interp.Machine(bcd=use_bcd)
         for fp in args.get("files") or []:
             machine.load_file(Path(str(fp)))
@@ -267,17 +382,19 @@ class MCPServer:
             results.append(
                 {
                     "expr": str(expr),
-                    "value": _json_safe(val),
+                    "value": json_safe(val),
                     "formatted": interp.format_value(val),
                 }
             )
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "bcd": use_bcd,
-            "functions": sorted(machine.funcs),
-            "globals": sorted(machine.globals_),
             "results": results,
         }
+        if include_symbols:
+            payload["functions"] = sorted(machine.funcs)
+            payload["globals"] = sorted(machine.globals_)
+        return payload
 
     def _tool_list(self, args: dict[str, Any]) -> dict[str, Any]:
         show_all = bool(args.get("all", False))
@@ -311,6 +428,9 @@ class MCPServer:
         run_lint = bool(args.get("lint", True))
         do_backup = bool(args.get("backup", True))
         backup_dir = Path(str(args.get("backup_dir") or backup.DEFAULT_BACKUP_DIR))
+        eval_expr = args.get("eval")
+        eval_mat = int(args.get("eval_mat", 9))
+        eval_timeout_s = float(args.get("eval_timeout_seconds", 8.0))
 
         if path_str is None and source is None:
             raise ValueError("Provide either 'path' or 'source'")
@@ -351,7 +471,7 @@ class MCPServer:
         if ftype == TYPE_PROGRAM:
             if source is None:
                 assert p is not None
-                source = _read_text_or_hpprgm(p)
+                source = read_source_file(p)
             if run_lint:
                 errs, _ = lint.validate_ppl(str(source))
                 if errs:
@@ -362,16 +482,18 @@ class MCPServer:
                     }
 
         backup_path: str | None = None
+        eval_res: eval_usb.EvalResult | None = None
         with self._calc_factory() as calc:
             calc.connect()
-            existing_objs = calc.list_objects()
-            existing = next(
-                (o for o in existing_objs if o.file_type == ftype and o.name == name),
-                None,
-            )
-            if do_backup and existing is not None:
-                saved = backup.save_pre_overwrite_backup(existing, backup_dir)
-                backup_path = str(saved)
+            if do_backup:
+                existing_objs = calc.list_objects()
+                existing = next(
+                    (o for o in existing_objs if o.file_type == ftype and o.name == name),
+                    None,
+                )
+                if existing is not None:
+                    saved = backup.save_pre_overwrite_backup(existing, backup_dir)
+                    backup_path = str(saved)
 
             if ftype == TYPE_PROGRAM:
                 calc.send_ppl(name, str(source), compress=compress)
@@ -402,13 +524,24 @@ class MCPServer:
                     raise RuntimeError(f"Verification failed for {name!r}")
                 verified = True
 
-        return {
-            "ok": True,
+            if eval_expr is not None:
+                eval_res = eval_usb.eval_on_device(
+                    calc,
+                    str(eval_expr),
+                    mat=eval_mat,
+                    timeout_s=eval_timeout_s,
+                )
+
+        payload: dict[str, Any] = {
+            "ok": True if eval_res is None else eval_res.ok,
             "name": name,
             "file_type": ftype,
             "verified": verified,
             "backup_path": backup_path,
         }
+        if eval_res is not None:
+            payload["eval"] = eval_res.to_dict()
+        return payload
 
     def _tool_pull(self, args: dict[str, Any]) -> dict[str, Any]:
         name = str(args["name"])
@@ -482,7 +615,7 @@ class MCPServer:
     def _tool_screen(self, args: dict[str, Any]) -> dict[str, Any]:
         from_file = args.get("from_file")
         out_path = Path(str(args["output_path"])) if args.get("output_path") else None
-        extract_text = bool(args.get("extract_text", False))
+        extract_text = bool(args.get("extract_text", True))
 
         if from_file is not None:
             png_bytes = Path(str(from_file)).read_bytes()

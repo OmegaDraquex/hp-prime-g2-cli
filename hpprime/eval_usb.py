@@ -9,13 +9,22 @@ import re
 import time
 from typing import TYPE_CHECKING
 
-from hpprime import numbers
+from hpprime import numbers, screen_text
+from hpprime._utils import split_top_level
 from hpprime.files import TYPE_MATRIX, TYPE_PROGRAM, PrimeObject
 
 if TYPE_CHECKING:
     from hpprime.protocol import HPPrimeG2
 
 DEFAULT_EVAL_NAME = "HPQEVAL"
+
+
+class EvalTimeoutError(TimeoutError):
+    """Raised when hardware eval times out, optionally carrying captured LCD OCR text."""
+
+    def __init__(self, message: str, *, screen_text: dict[str, object] | None = None) -> None:
+        super().__init__(message)
+        self.screen_text = screen_text
 
 TYPE_NAMES: dict[int, str] = {
     0: "real",
@@ -111,44 +120,18 @@ def _normalize_prime_num_text(text: str) -> str:
     )
 
 
-def _split_top_level(text: str) -> list[str]:
-    items: list[str] = []
-    cur: list[str] = []
-    depth = 0
-    in_str = False
-    for ch in text:
-        if ch == '"':
-            in_str = not in_str
-            cur.append(ch)
-            continue
-        if not in_str:
-            if ch in "({[":
-                depth += 1
-            elif ch in ")}]":
-                depth = max(0, depth - 1)
-            elif ch == "," and depth == 0:
-                items.append("".join(cur).strip())
-                cur = []
-                continue
-        cur.append(ch)
-    tail = "".join(cur).strip()
-    if tail:
-        items.append(tail)
-    return items
-
-
 def _parse_scalar_token(token: str) -> object:
     t = _normalize_prime_num_text(token)
     if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
         return t[1:-1]
     if t.startswith("{") and t.endswith("}"):
         inner = t[1:-1].strip()
-        return [_parse_scalar_token(x) for x in _split_top_level(inner)] if inner else []
+        return [_parse_scalar_token(x) for x in split_top_level(inner)] if inner else []
     if t.startswith("[") and t.endswith("]"):
         inner = t[1:-1].strip()
-        return [_parse_scalar_token(x) for x in _split_top_level(inner)] if inner else []
+        return [_parse_scalar_token(x) for x in split_top_level(inner)] if inner else []
     if t.startswith("(") and t.endswith(")"):
-        parts = _split_top_level(t[1:-1])
+        parts = split_top_level(t[1:-1])
         if len(parts) == 2:
             try:
                 return {
@@ -169,7 +152,7 @@ def _parse_scalar_token(token: str) -> object:
 def _parse_complex_text(raw_text: str) -> object:
     t = _normalize_prime_num_text(raw_text)
     if t.startswith("(") and t.endswith(")"):
-        parts = _split_top_level(t[1:-1])
+        parts = split_top_level(t[1:-1])
         if len(parts) == 2:
             try:
                 return {"real": float(parts[0]), "imag": float(parts[1])}
@@ -290,10 +273,22 @@ def eval_on_device(
         calc.press_keys(["esc", "home"])
         calc.type_text(name, press_enter=True)
 
+        # Re-enter V3 session mode once after 0xEC key injection; do not reset on every poll.
+        calc.connect()
         deadline = time.monotonic() + timeout_s
         while True:
-            calc.connect()
-            objs = calc.list_objects()
+            t_poll = time.monotonic()
+            try:
+                objs = calc.list_objects()
+            except (TimeoutError, RuntimeError, OSError):
+                if time.monotonic() < deadline:
+                    try:
+                        calc.connect()
+                    except Exception:
+                        pass
+                objs = []
+            xfer_s = time.monotonic() - t_poll
+
             mat_obj = next(
                 (o for o in objs if o.file_type == TYPE_MATRIX and o.name == mat_name),
                 None,
@@ -308,11 +303,22 @@ def eval_on_device(
                         return res
                 except numbers.UnexpectedFormat:
                     pass
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    f"Timed out after {timeout_s:.1f} s waiting for {mat_name} result from {name}"
+            now = time.monotonic()
+            if now >= deadline:
+                captured_text: dict[str, object] | None = None
+                try:
+                    _, _, png_bytes = calc.capture_screen_png()
+                    captured_text = screen_text.extract_screen_text(png_bytes).to_dict()
+                except Exception:
+                    captured_text = None
+                raise EvalTimeoutError(
+                    f"Timed out after {timeout_s:.1f} s waiting for {mat_name} result from {name}",
+                    screen_text=captured_text,
                 )
-            time.sleep(poll_interval)
+            adaptive_wait = max(poll_interval, min(2.0, xfer_s * 0.5))
+            wait_s = min(adaptive_wait, max(0.0, deadline - time.monotonic()))
+            if wait_s > 0:
+                time.sleep(wait_s)
     finally:
         if not keep_temp:
             try:

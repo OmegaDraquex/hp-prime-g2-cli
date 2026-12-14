@@ -3,54 +3,38 @@
 > Cross-platform USB HID V3 CLI, binary container toolkit, PC-side PPL runner/linter, and headless Virtual Calculator driver for the HP Prime G2 graphing calculator.
 
 ## Key Documents
-- [AGENTS.md](../AGENTS.md): Always-on PPL/CAS engineering rules, emulator automation quirks, and test commands.
+- [AGENTS.md](../AGENTS.md): Always-on engineering rules, exact commands, and test guardrails.
 - [README.md](../README.md): Installation, CLI usage, library examples, USB permissions, and repository layout.
+- [ppl-cas-rules.md](../.agents/skills/hp-prime-ppl-dev/references/ppl-cas-rules.md): Terse PPL + CAS syntax and firmware 2.4.2+ rule sheet.
 - [docs/HP_PRIME_PPL_AGENT_GUIDE.md](HP_PRIME_PPL_AGENT_GUIDE.md): Complete PPL syntax, Firmware 2.4.2+ CAS patterns, graphics double buffering, and touch/key handling.
 - [docs/HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md](HP_PRIME_HARDWARE_AND_FUNCTIONS_GUIDE.md): Hardware specs, key codes, built-in apps, and common functions overview.
 - [docs/protocol.md](protocol.md): Reverse-engineered HP Prime G2 USB HID V3 (`0xF7`/`0xF9`/`0xEB`) and legacy remote (`0xFC`/`0xEC`) wire specs.
 - [docs/CROSS_PLATFORM_EMULATOR_PLAN.md](CROSS_PLATFORM_EMULATOR_PLAN.md): Notes on Virtual Calculator automation across platforms.
-- [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md): MIT attribution for components adapted from `JordiRigau/hp-prime-kit`.
+- [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md): MIT attribution for adapted third-party components.
 
 ## CLI Commands (`hpprime`)
 - `hpprime doctor`: Check Python `>= 3.10`, bundled templates, `hidapi`, USB G2 connection, and optional Windows emulator readiness.
+- `hpprime check FILES... [--call EXPR]... [--json]`: Lint, parse-check, and optionally execute PPL files in one call.
+- `hpprime lint FILES... [--quiet] [--all-warnings]`: Run G2 static PPL/CAS/UI checks on `.ppl`, `.txt`, or `.hpprgm` files.
+- `hpprime run FILES... [--call EXPR]...`: Execute PPL functions locally on the PC 12-digit BCD interpreter.
 - `hpprime info`: Query G2 hardware/firmware/build/serial via `0xFA` without altering device state.
 - `hpprime list [--all]`: Request backup stream via `0xF9` and list programs (or all objects).
-- `hpprime send FILE [--name NAME] [--compress/--no-compress] [--verify] [--lint]`: Send `.ppl`/`.txt` or `.hpprgm` over V3 USB HID.
-- `hpprime pull NAME [-o OUTFILE]`: Pull PPL program source (case-sensitive match).
+- `hpprime send FILE [--name NAME] [--compress/--no-compress] [--verify] [--lint] [--eval EXPR]`: Send `.ppl`/`.txt`/`.hpprgm`/`.hpappdir`/`.hpmat` over V3 USB HID, optionally evaluating immediately.
+- `hpprime pull NAME [-o OUTFILE]`: Pull PPL program source or objects (case-sensitive match).
 - `hpprime delete NAMES... [--verify]`: Delete one or more PPL programs via `0xEB`.
-- `hpprime screen [-o screen.png]`: Capture the 320x240 LCD over USB (`0xFC 0x08`) and convert 16-bit `xRRRRRGGGGGBBBBB` to 8-bit RGB PNG.
+- `hpprime eval EXPR [--json]`: Evaluate a PPL expression on physical hardware via `HPQEVAL` + `M9`.
+- `hpprime screen [-o screen.png] [--text]`: Capture the 320x240 LCD over USB (`0xFC 0x08`) and extract deterministic LCD text.
 - `hpprime press KEYS... | --list`: Press G2 keys by name/symbol/code (`0..50`) via `0xEC` + `0x01`.
 - `hpprime type TEXT [--enter]`: Type ASCII letters and digits with automatic Alpha/Shift handling.
-- `hpprime lint FILES... [--quiet]`: Run G2 static PPL/CAS/UI checks on `.ppl`, `.txt`, or `.hpprgm` files.
-- `hpprime run FILES... [--call EXPR]...`: Execute PPL functions locally on the PC interpreter.
-- `hpprime compare FILES... --call EXPR... [--generate-harness -o FILE | --mat-file M9.hpmat]`: Build `HPKCMP` harness or compare PC answers against an exported `.hpmat`.
+- `hpprime compare FILES... --call EXPR... [--generate-harness -o FILE | --mat-file M9.hpmat]`: Build `HPKCMP` harness or compare PC answers vs `.hpmat` / RGB565 screens.
 - `hpprime prgm {read,write,verify}`: Inspect, build, and round-trip `.hpprgm` TLV containers.
-- `hpprime app {build,check}`: Build and verify `.hpappdir` Python or PPL app folders (with MicroPython import and `MOUSE` checks).
+- `hpprime app {build,check}`: Build and verify `.hpappdir` Python or PPL app folders.
 - `hpprime matrix {read,write,nums}`: Convert CSV <-> `.hpmat` (8-byte BCD floats) and inspect compiled `.hpprgm` symbol blocks.
-
-## Python Library (`hpprime/`)
-- `hpprime.protocol`: `HPPrimeG2`, `DeviceInfo`, `chunk_v3_message` (USB HID V3 + legacy `0xFC`/`0xEC` over `hidapi`).
-- `hpprime.files`: `encode_ppl_program`, `encode_delete_object`, `decode_f7_message`, `decode_ppl_source`, `PrimeObject`.
-- `hpprime.crc`: `crc16_xmodem`, `compute_v3_object_crc`, `compute_f7_crc`, `verify_f7_raw`.
-- `hpprime.hpprgm`: `.hpprgm` TLV container `read`, `write`, `has_compiled_block`, `normalize_source`, `default_template_bytes`.
-- `hpprime.numbers`: 8-byte HP Prime BCD `decode`/`encode`, `read_hpmat`/`write_hpmat`, compiled-block `symbols`.
-- `hpprime.appdir`: `.hpappdir` `build`, `check`, `put_ppl_program`, `check_imports`, `check_mouse`.
-- `hpprime.interp`: Zero-dependency PC PPL interpreter (`lex`, `Parser`, `Machine`, `PPLError`, `Unsupported`).
-- `hpprime.compare`: `harness`, `program_source`, `here`, `read_mat_results`, `verdicts`, `format_report`.
-- `hpprime.remote`: Key codes `0..50` (`KEYS`), `keys_for_text`, pure-Python 16-bit-to-RGB PNG conversion (`convert_g2_screen_png`).
-- `hpprime.lint`: Static G2 PPL/CAS/UI linter (`validate_ppl`).
-- `hpprime.doctor`: Environment and USB diagnostic checks (`run_checks`, `format_report`).
+- `hpprime mcp`: Run the stdio JSON-RPC 2.0 MCP server.
 
 ## Windows Virtual Calculator (`tools/emu_driver.py`)
-- `emu_driver.py load <file.ppl> [--name NAME] [--fresh|--no-fresh] [--no-paste]`: Paste/stream into `HPPrime.exe` and run Check.
-- `emu_driver.py run <NAME> [--menus 4,1] [--confirm-input]`: Launch from Program Catalog and navigate `CHOOSE`/`INPUT` dialogs.
-- `emu_driver.py eval <expr> [--out path.png]`: Evaluate expression on Home screen and capture LCD.
-- `emu_driver.py install <file-or-.hpappdir> [--force]`: Drop `.hpprgm`, `.hpappdir`, or `.hpmat` into the emulator mailbox folder (`HPPRIME_EMU_ROOT` or `Documents\HP Prime\Calculators\Prime`).
+- `emu_driver.py load <file.ppl> [--name NAME] [--fresh|--no-fresh] [--no-paste] [--json]`: Paste/stream into `HPPrime.exe`, run Check, and optionally emit LCD OCR JSON.
+- `emu_driver.py run <NAME> [--menus 4,1] [--confirm-input] [--json]`: Launch from Program Catalog, capture output, and optionally emit LCD OCR JSON.
+- `emu_driver.py eval <expr> [--out path.png] [--json]`: Evaluate expression on Home screen and capture LCD / OCR JSON.
+- `emu_driver.py install <file-or-.hpappdir> [--force]`: Drop `.hpprgm`, `.hpappdir`, or `.hpmat` into the emulator mailbox folder.
 - `emu_driver.py pull-mat [M9] -o M9.hpmat`: Copy an `.hpmat` matrix out of the emulator mailbox folder.
-
-## Inviolable PPL & CAS Constraints (Summary)
-- 1-based indexing with parentheses `L(i)`, NEVER `L[i]`; never index a call directly (`F()(i)`).
-- No `ELSEIF`/`ELIF`/`ENDIF`/`ENDFOR`; close every block with `END;`.
-- `<= 8` vars per `LOCAL` or `EXPORT` line (`<= 32` locals per function); never export Home `A`/`Y`/`Z`; strict ASCII source.
-- Parse dynamic CAS formulas via `ParseCAS(s)` (`EXPR("CAS(" + CHAR(34) + s + CHAR(34) + ")")`), wrap CAS numbers in `CAS.evalf(...)`, fold `-infinity` lower bounds via `subst(f, v, -v)`, use `NOT(a == b)` with parenthesized `AND`/`OR` on strings.
-- Zero-arg `EXPORT` functions run from Home without `()`. Use `_P` commands for pixel coords, drain `GETKEY` before waiting, check `TYPE()` on `WAIT(-1)` before numeric comparison, and wait before returning after drawing.
