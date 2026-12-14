@@ -81,3 +81,20 @@ Verified across all 46 `0xF7` objects in `01_connect_and_send.pcap` (46/46 pass)
 - `crc16` uses the same CRC-16/XMODEM algorithm over `b"\xeb\x03" + u32be(raw_len) + raw[:2] + b"\x00\x00" + raw[4:]`.
 - Calculator responds with a standard `0xFE 0x01` transport ACK.
 - Verified byte-for-byte against `03_delete.pcap` (`clitest` and `new program`).
+
+---
+
+## 7. Legacy Remote Control (`0xFC` Screen Capture & `0xEC` Key Injection)
+
+*Adapted from `JordiRigau/hp-prime-kit` (`docs/topics/usb.md`, MIT License, Copyright (c) 2026 Jordi Rigau), measured on HP Prime G2 firmware `2.4.15515`.*
+
+Before entering V3 (`0xFF 0xEC` / `0xFD`), the calculator answers legacy 1024-byte HID requests directly (skipping any `0xFE`/`0xFF` control frames):
+
+### Screen Capture (`0xFC 0x08`)
+- Host sends `00 fc 08` zero-padded to 1024 bytes.
+- Calculator replies with `00 fc 03 <size:u32be> <data>` followed by continuation frames `01 ...`, `02 ...` until `size` bytes are received.
+- Reply payload contains `2` checksum bytes, `08 ff ff ff ff`, and a `320x240` **16-bit greyscale PNG** (`IHDR` depth `16`, color type `0`) whose 16-bit little-endian pixels encode `xRRRRRGGGGGBBBBB` RGB555 color values (e.g. `0xFF 0x7F` for white). `hpprime.remote.convert_g2_screen_png()` converts this to a standard 8-bit RGB PNG.
+
+### Key Injection (`0xEC` + `0x01`)
+- Host sends `00 ec 03 00 00 00 01 <key_code:u8>` (key codes `0..50` defined in `hpprime.remote.KEYS`), followed by a `01` release frame zero-padded to 1024 bytes.
+- The key takes effect when the `01` frame arrives; the calculator paces long sequences (~2.3–2.9 s per key) without emitting an ACK packet.

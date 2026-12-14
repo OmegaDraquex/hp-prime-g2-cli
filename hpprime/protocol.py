@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 import struct
 import sys
@@ -16,6 +17,17 @@ from hpprime.files import (
     decode_f7_message,
     encode_delete_object,
     encode_ppl_program,
+)
+from hpprime.remote import (
+    CMD_SCREEN,
+    KEY_GAP,
+    PNG_SIG,
+    RELEASE,
+    SCREEN_FORMAT,
+    convert_g2_screen_png,
+    key_code,
+    key_frame,
+    keys_for_text,
 )
 
 
@@ -320,3 +332,92 @@ class HPPrimeG2:
     def delete_ppl(self, name: str, *, timeout_ms: int = 5000) -> None:
         """Delete a PPL program on the calculator."""
         self.delete_object(name, file_type=TYPE_PROGRAM, timeout_ms=timeout_ms)
+
+    # ------------------------------------------------------------------
+    # Legacy framing (0xFC screen capture & 0xEC key injection)
+    # Adapted from JordiRigau/hp-prime-kit (MIT License, Copyright (c) 2026 Jordi Rigau)
+    # ------------------------------------------------------------------
+
+    def _write_legacy_frame(self, frame: bytes) -> None:
+        if len(frame) > self.REPORT_SIZE:
+            raise ValueError(
+                f"Legacy frame too long ({len(frame)} bytes > {self.REPORT_SIZE})"
+            )
+        self._write_report(frame.ljust(self.REPORT_SIZE, b"\x00"))
+
+    def _read_legacy_reply(
+        self,
+        command: int,
+        *,
+        first_timeout_ms: int = 8000,
+        next_timeout_ms: int = 2000,
+    ) -> bytes:
+        data: bytearray | None = None
+        size = 0
+        sequence = 0
+        deadline = time.monotonic() + (first_timeout_ms / 1000.0)
+        while True:
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                if data is None:
+                    raise TimeoutError(
+                        f"Timed out after {first_timeout_ms} ms waiting for 0x{command:02X} reply"
+                    )
+                raise TimeoutError(
+                    f"Reply for 0x{command:02X} stopped after {len(data)} of {size} bytes"
+                )
+            pkt = self._read_report(remaining_ms)
+            if not pkt or pkt[0] in (0xFE, 0xFF):
+                continue
+            if data is None:
+                if len(pkt) < 7 or pkt[0] != 0x00 or pkt[1] != command:
+                    continue
+                size = struct.unpack_from(">I", pkt, 3)[0]
+                data = bytearray(pkt[7:])
+            else:
+                sequence = (sequence + 1) & 0xFF
+                if pkt[0] != sequence:
+                    raise RuntimeError(
+                        f"Out-of-order legacy reply: report {pkt[0]} (expected {sequence})"
+                    )
+                data.extend(pkt[1:])
+            if len(data) >= size:
+                return bytes(data[:size])
+            deadline = time.monotonic() + (next_timeout_ms / 1000.0)
+
+    def capture_screen_raw(self, *, timeout_ms: int = 8000) -> bytes:
+        """Request the calculator LCD via ``0xFC 0x08`` and return the raw embedded PNG."""
+        self._drain_input()
+        self._write_legacy_frame(bytes([0x00, CMD_SCREEN, SCREEN_FORMAT]))
+        data = self._read_legacy_reply(CMD_SCREEN, first_timeout_ms=timeout_ms)
+        start = data.find(PNG_SIG)
+        if start < 0:
+            raise RuntimeError("Screen reply did not contain a PNG image")
+        return data[start:]
+
+    def capture_screen_png(self, *, timeout_ms: int = 8000) -> tuple[int, int, bytes]:
+        """Capture the calculator screen and return ``(width, height, rgb_png_bytes)``."""
+        raw_png = self.capture_screen_raw(timeout_ms=timeout_ms)
+        return convert_g2_screen_png(raw_png)
+
+    def press_keys(
+        self, keys: Sequence[str | int], *, gap: float = KEY_GAP
+    ) -> list[int]:
+        """Send one or more key presses over USB HID (validates all keys upfront)."""
+        codes = [key_code(k) for k in keys]
+        for code in codes:
+            self._write_legacy_frame(key_frame(code))
+            self._write_legacy_frame(RELEASE)
+            if gap > 0:
+                time.sleep(gap)
+        return codes
+
+    def type_text(
+        self, text: str, *, press_enter: bool = False, gap: float = KEY_GAP
+    ) -> list[str]:
+        """Type ASCII letters and digits on the calculator, optionally pressing Enter."""
+        names = keys_for_text(text)
+        if press_enter:
+            names.append("enter")
+        self.press_keys(names, gap=gap)
+        return names

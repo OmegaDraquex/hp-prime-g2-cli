@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import tempfile
 import unittest
 
 try:
@@ -15,8 +16,10 @@ from tools.emu_driver import (
     compact_ppl_lines,
     format_numeric_input,
     has_error_icon,
+    install_to_emulator,
     is_row_highlighted_pixel,
     is_shift_active_pixel,
+    pull_matrix_from_emulator,
     resolve_eval_out_path,
 )
 from tools.test_ppl_syntax import Parser, lex, validate_ppl
@@ -145,6 +148,98 @@ END;
             expect_warning=True,
         )
 
+    def test_hp_prime_kit_verified_rules_trigger(self) -> None:
+        _assert_rule(
+            self,
+            "EXPORT v1, v2, v3, v4, v5, v6, v7, v8, v9;\nEXPORT F()\nBEGIN\n  RETURN 1;\nEND;\n",
+            "[export-limit]",
+        )
+        _assert_rule(
+            self,
+            "EXPORT Z := 1;\nEXPORT F()\nBEGIN\n  RETURN Z;\nEND;\n",
+            "[export-home-variable]",
+        )
+        _assert_rule(
+            self,
+            "EXPORT M0 := [[1]];\nEXPORT F()\nBEGIN\n  RETURN 1;\nEND;\n",
+            "[export-home-variable]",
+            expect_warning=True,
+        )
+        _assert_rule(
+            self,
+            'EXPORT F()\nBEGIN\n  RETURN EXPR("");\nEND;\n',
+            "[expr-empty]",
+        )
+        _assert_rule(
+            self,
+            'EXPORT F()\nBEGIN\n  RETURN MID("abc", 0, 2);\nEND;\n',
+            "[one-based]",
+        )
+        _assert_rule(
+            self,
+            "EXPORT F()\nBEGIN\n  LOCAL L := {1, 2, 3};\n  RETURN L(0);\nEND;\n",
+            "[one-based]",
+            expect_warning=True,
+        )
+        _assert_rule(
+            self,
+            "EXPORT F()\nBEGIN\n  RECT(10, 20, 100, 50, RGB(0, 0, 0));\n  RETURN 0;\nEND;\n",
+            "[draw-units]",
+            expect_warning=True,
+        )
+
+    def test_ui_and_runtime_rules_trigger_and_respect_safe_patterns(self) -> None:
+        _assert_rule(
+            self,
+            'EXPORT F()\nBEGIN\n  TEXTOUT_P("\u25c4", G0, 0, 0, 3, 0, 100);\n  WAIT(-1);\nEND;\n',
+            "[font-glyph]",
+            expect_warning=True,
+        )
+        _assert_rule(
+            self,
+            'EXPORT F()\nBEGIN\n  LOCAL i, v;\n  FOR i FROM 1 TO 3 DO\n    v := EXPR("1+1");\n  END;\n  RETURN v;\nEND;\n',
+            "[expr-in-loop]",
+            expect_warning=True,
+        )
+        _assert_rule(
+            self,
+            "EXPORT SHOW()\nBEGIN\n  RECT_P(G0, 0, 0, 10, 10, 0, 0);\n  RETURN 0;\nEND;\n",
+            "[draw-then-return]",
+            expect_warning=True,
+        )
+        # Safe: drawing inside app hook START() or with FREEZE/WAIT should NOT warn
+        errs, warns = validate_ppl(
+            "EXPORT START()\nBEGIN\n  RECT_P(G0, 0, 0, 10, 10, 0, 0);\nEND;\n"
+        )
+        self.assertEqual(errs, [])
+        self.assertEqual(warns, [])
+
+        _assert_rule(
+            self,
+            "EXPORT F()\nBEGIN\n  REPEAT UNTIL GETKEY >= 0;\n  RETURN 0;\nEND;\n",
+            "[wait-undrained]",
+            expect_warning=True,
+        )
+        # Safe: draining GETKEY before waiting should NOT warn
+        errs, warns = validate_ppl(
+            "EXPORT F()\nBEGIN\n  REPEAT UNTIL GETKEY < 0;\n  REPEAT UNTIL GETKEY >= 0;\n  RETURN 0;\nEND;\n"
+        )
+        self.assertEqual(errs, [])
+        self.assertEqual(warns, [])
+
+        _assert_rule(
+            self,
+            "EXPORT F()\nBEGIN\n  LOCAL ev;\n  ev := WAIT(-1);\n  IF ev == 30 THEN RETURN 1; END;\n  RETURN 0;\nEND;\n",
+            "[wait-touch]",
+            expect_warning=True,
+        )
+        # Safe: checking TYPE(ev) suppresses [wait-touch]
+        errs, warns = validate_ppl(
+            "EXPORT F()\nBEGIN\n  LOCAL ev;\n  ev := WAIT(-1);\n  IF TYPE(ev) == 0 AND ev == 30 THEN RETURN 1; END;\n  RETURN 0;\nEND;\n"
+        )
+        self.assertEqual(errs, [])
+        self.assertEqual(warns, [])
+
     def test_emu_driver_offline_helpers(self) -> None:
         raw = "// header\nEXPORT F()\nBEGIN\n  // inline comment\n  RETURN 1;\nEND;\n"
         self.assertEqual(
@@ -191,6 +286,40 @@ END;
         args_eval = parser.parse_args(["eval", "1+1", "--out", "_emu_out"])
         self.assertEqual(args_eval.cmd, "eval")
         self.assertEqual(args_eval.out, Path("_emu_out"))
+
+        args_inst = parser.parse_args(["install", "demo.hpprgm", "--force"])
+        self.assertEqual(args_inst.cmd, "install")
+        self.assertEqual(args_inst.path, Path("demo.hpprgm"))
+        self.assertTrue(args_inst.force)
+
+        args_pull = parser.parse_args(["pull-mat", "M9", "-o", "out.hpmat"])
+        self.assertEqual(args_pull.cmd, "pull-mat")
+        self.assertEqual(args_pull.matrix, "M9")
+        self.assertEqual(args_pull.out, Path("out.hpmat"))
+
+    def test_emu_driver_mailbox_install_and_pull_mat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            calc_dir = root / "Prime"
+            src_prgm = root / "DEMO.hpprgm"
+            src_prgm.write_bytes(b"hpprgm-bytes")
+            dst_prgm = install_to_emulator(src_prgm, calc_dir, check_running=False)
+            self.assertEqual(dst_prgm.read_bytes(), b"hpprgm-bytes")
+
+            src_app = root / "MYAPP.hpappdir"
+            src_app.mkdir()
+            (src_app / "main.py").write_text("print(1)\n", encoding="utf-8")
+            dst_app = install_to_emulator(src_app, calc_dir, check_running=False)
+            self.assertTrue((dst_app / "main.py").is_file())
+
+            (calc_dir / "M9.hpmat").write_bytes(b"hpmat-bytes")
+            pulled = pull_matrix_from_emulator("9", root / "out" / "M9.hpmat", calc_dir)
+            self.assertEqual(pulled.read_bytes(), b"hpmat-bytes")
+
+            bad = root / "bad.txt"
+            bad.write_text("nope", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                install_to_emulator(bad, calc_dir, check_running=False)
 
 
 if __name__ == "__main__":

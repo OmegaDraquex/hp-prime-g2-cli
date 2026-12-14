@@ -20,6 +20,7 @@ import argparse
 import ctypes
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import time
@@ -86,6 +87,98 @@ def resolve_eval_out_path(out_path: Path | str) -> Path:
     if p.is_dir() or not p.suffix:
         return p / "home_eval.png"
     return p
+
+
+SUPPORTED_MAILBOX_SUFFIXES = (".hpprgm", ".hpappdir", ".hpmat")
+
+
+def resolve_calc_dir(calc_dir: Path | None = None) -> Path:
+    """Resolve the Virtual Calculator mailbox directory, respecting HPPRIME_EMU_ROOT."""
+    if calc_dir is not None:
+        return Path(calc_dir)
+    env_root = os.environ.get("HPPRIME_EMU_ROOT")
+    if env_root:
+        return Path(env_root)
+    return DEFAULT_CALC_DIR
+
+
+def is_emulator_running() -> bool:
+    """Return True if HPPrime.exe appears to be running on Windows."""
+    if os.name != "nt":
+        return False
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq HPPrime.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return "HPPrime.exe" in proc.stdout
+    except OSError:
+        return False
+
+
+def install_to_emulator(
+    src: Path,
+    calc_dir: Path,
+    *,
+    force: bool = False,
+    check_running: bool = True,
+) -> Path:
+    """Copy a ``.hpprgm``, ``.hpappdir``, or ``.hpmat`` into the Virtual Calculator folder."""
+    src_path = Path(src)
+    if not src_path.exists():
+        raise FileNotFoundError(f"Source does not exist: {src_path}")
+    suffix = src_path.suffix.lower()
+    if suffix not in SUPPORTED_MAILBOX_SUFFIXES:
+        raise ValueError(
+            f"Unsupported mailbox item {src_path.name!r}; expected one of {', '.join(SUPPORTED_MAILBOX_SUFFIXES)}"
+        )
+    if check_running and not force and is_emulator_running():
+        raise RuntimeError(
+            "HPPrime.exe is currently running; close it first or pass --force "
+            "(the Virtual Calculator reads its folder at launch)."
+        )
+
+    dest_dir = Path(calc_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / src_path.name
+    if src_path.is_dir():
+        if suffix != ".hpappdir":
+            raise ValueError(f"Directory source must end with .hpappdir, got {src_path.name!r}")
+        shutil.copytree(src_path, dest, dirs_exist_ok=True)
+    else:
+        if suffix == ".hpappdir":
+            raise ValueError(f"{src_path} must be a directory for .hpappdir")
+        shutil.copy2(src_path, dest)
+    return dest
+
+
+def pull_matrix_from_emulator(
+    mat_name: str,
+    out_path: Path,
+    calc_dir: Path,
+) -> Path:
+    """Copy an ``M0..M9.hpmat`` matrix out of the Virtual Calculator folder."""
+    raw = mat_name.strip()
+    if raw.isdigit():
+        filename = f"M{raw}.hpmat"
+    elif raw.lower().endswith(".hpmat"):
+        filename = raw
+    else:
+        filename = f"{raw}.hpmat"
+
+    src = Path(calc_dir) / filename
+    if not src.is_file():
+        raise FileNotFoundError(
+            f"{src} not found (close HPPrime.exe after running so it flushes M*.hpmat)."
+        )
+    dest = Path(out_path)
+    if dest.parent:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dest)
+    return dest
 
 
 def is_shift_active_pixel(rgb: Sequence[int]) -> bool:
@@ -735,13 +828,49 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_eval = sub.add_parser("eval", help="Evaluate an expression on the Home screen")
     p_eval.add_argument("expr")
     p_eval.add_argument("--out", type=Path, default=Path("_emu_out/home_eval.png"))
+
+    p_install = sub.add_parser(
+        "install",
+        help="Copy a .hpprgm, .hpappdir, or .hpmat into the Virtual Calculator mailbox folder",
+    )
+    p_install.add_argument("path", type=Path, help="Path to .hpprgm, .hpappdir, or .hpmat")
+    p_install.add_argument(
+        "--force",
+        action="store_true",
+        help="Copy even if HPPrime.exe is running",
+    )
+
+    p_pull_mat = sub.add_parser(
+        "pull-mat",
+        help="Copy an M0..M9.hpmat matrix out of the Virtual Calculator mailbox folder",
+    )
+    p_pull_mat.add_argument("matrix", nargs="?", default="M9", help="Matrix name or index (default: M9)")
+    p_pull_mat.add_argument("-o", "--out", type=Path, default=Path("M9.hpmat"), help="Destination .hpmat path")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    with HPPrimeEmulator(exe_path=args.exe, calc_dir=args.calc_dir) as emu:
+    effective_calc_dir = (
+        resolve_calc_dir(None) if args.calc_dir == DEFAULT_CALC_DIR else args.calc_dir
+    )
+
+    if args.cmd == "install":
+        dest = install_to_emulator(
+            args.path, effective_calc_dir, force=args.force
+        )
+        print(f"INSTALLED: {args.path} -> {dest}")
+        return 0
+
+    if args.cmd == "pull-mat":
+        dest = pull_matrix_from_emulator(
+            args.matrix, args.out, effective_calc_dir
+        )
+        print(f"PULLED MATRIX: {dest}")
+        return 0
+
+    with HPPrimeEmulator(exe_path=args.exe, calc_dir=effective_calc_dir) as emu:
         if args.cmd == "load":
             name = args.name or args.file.stem
             src = args.file.read_text(encoding="utf-8")

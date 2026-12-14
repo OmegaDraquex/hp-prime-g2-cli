@@ -25,16 +25,18 @@ Follow all rules in [AGENTS.md](../../../AGENTS.md) and [docs/HP_PRIME_PPL_AGENT
 - Use `ParseCAS(s)` (`EXPR("CAS(" + CHAR(34) + s + CHAR(34) + ")")`) for dynamic CAS formulas; **never pass `STRING(casObj)` back into `ParseCAS(...)`** (keep CAS objects native with `CAS.simplify`, `CAS.subst`, `CAS.diff`, `CAS.exp2trig`).
 - Use `NOT(a == b)` for string inequality, parenthesized `(a == "x") OR (b == "y")`, `CAS.evalf(...)` before `ROUND`/`SQRT`/`MIN`/`MAX`, and fold `-infinity` integration bounds onto `+infinity` via `subst(f, v, -v)` (`0..+infinity` for `(-inf, +inf)`).
 
-## 3. Static Lint & Wire Encoding Check
+## 3. Static Lint, PC Runner & Wire Encoding Check
 
 Always use `.\.venv\Scripts\python.exe` (it provides both `hid` and `pillow`):
 
 ```powershell
+.\.venv\Scripts\hpprime.exe lint path\to\MYPROG.ppl
 .\.venv\Scripts\python.exe tools\test_ppl_syntax.py path\to\MYPROG.ppl
+.\.venv\Scripts\hpprime.exe run path\to\MYPROG.ppl --call "MYFUNC(1)"
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-Fix any errors or warnings until `test_ppl_syntax.py` reports `0 errors, 0 warnings`.
+Fix any errors or warnings until `hpprime lint` / `test_ppl_syntax.py` reports `0 errors, 0 warnings`.
 
 ## 4. Emulator Compile-Check & Live Runtime Verification (Windows Only)
 
@@ -69,11 +71,13 @@ On Windows, use [tools/emu_driver.py](../../../tools/emu_driver.py) to test agai
 
 4. Remove temporary `_emu_out/` screenshots when finished.
 
-## 5. Flash to Physical HP Prime G2 (Optional / Final Deploy)
+## 5. Flash & Remote Control on Physical HP Prime G2 (Optional / Final Deploy)
 
 Close **HP Connectivity Kit** first, connect the HP Prime G2 over USB, and run:
 
 ```powershell
+.\.venv\Scripts\hpprime.exe doctor
 .\.venv\Scripts\hpprime.exe info
-.\.venv\Scripts\hpprime.exe send path\to\MYPROG.ppl --name MYPROG --verify
+.\.venv\Scripts\hpprime.exe send path\to\MYPROG.ppl --name MYPROG --verify --lint
+.\.venv\Scripts\hpprime.exe screen -o screen.png
 ```

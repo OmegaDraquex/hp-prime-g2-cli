@@ -34,9 +34,9 @@ The HP Prime G2 PPL compiler is notoriously unforgiving. The compiler will rejec
 * ❌ **WRONG**: `counts[val] := counts[val] + 1;`
 * ✅ **CORRECT**: `counts(val) := counts(val) + 1;`
 
-### Rule 2: Lists and Matrices Are 1-Based (`1..N`)
+### Rule 2: Lists, Strings, and Matrices Are 1-Based (`1..N`) (`ppl.one-based`, G2/emulator)
 * Indexing starts at `1`.
-* Reading index `0` on a list returns the *last* element on some firmware or throws an out-of-range error; on matrices and strings, index `0` causes an immediate runtime exception.
+* **Trap on Lists (`L(0)`):** Reading `L(0)` on a non-empty list returns its **last** element without throwing an error, and `L(0) := v` appends `v` to the end (`emulator`-measured). An empty list, string (`S(0)`), `MID(s, 0, ...)`, or matrix (`M(0)`, `M(0, 1)`) at index `0` raises a runtime error (`G2`/`emulator`).
 * A list of 5 elements is indexed from `1` to `5`.
 
 ### Rule 3: `ELSEIF` and `ELIF` Do NOT Exist in HP PPL
@@ -68,10 +68,10 @@ The HP Prime G2 PPL compiler is notoriously unforgiving. The compiler will rejec
   END;
   ```
 
-### Rule 4: `LOCAL` Declarations MUST Be at the Top of `BEGIN` ($\le 8$ Variables per Line)
-* In HP PPL, `LOCAL` declarations must occur **immediately after `BEGIN`**, before *any* executable code or assignments.
-* Declaring `LOCAL` inside an `IF`, `FOR`, or `WHILE` block will fail compilation on physical G2 hardware (`ppl.locals-at-top`).
-* Hardware limit: A single `LOCAL` statement can declare at most **8 variables**. If you declare 9 or more on one line, compilation fails (`ppl.local-limit`).
+### Rule 4: `LOCAL` Declarations, Limits (`<= 8`), and Block Scoping (`G2`)
+* **Strict Linter Style (`[local-first]`):** `tools/test_ppl_syntax.py` enforces placing `LOCAL` declarations at the top of `BEGIN` before executable statements (`[local-first]`). Note: G2 firmware `2.4.15515` measurements in `JordiRigau/hp-prime-kit` showed `LOCAL` *does* compile after statements and inside blocks (`IF`, `FOR`, `WHILE`, `REPEAT`, `CASE`, `IFERR`), where each `LOCAL` is strictly scoped until its enclosing block ends (`ppl.local-block-scope`, `G2` — reading it after `END` or in an `ELSE`/`THEN`/`UNTIL` sibling clause fails compilation).
+* **Hardware limit:** A single `LOCAL` statement can declare at most **8 variables**. Declaring 9 or more on one line fails compilation (`ppl.local-limit`, `G2`).
+* **Export limits & Home variable trap (`G2`):** A single `EXPORT` variable statement also holds at most **8 variables** (`ppl.export-initialised`, `G2`), and exporting Home's single-letter variables `A`, `Y`, or `Z` fails compilation (`ppl.export-home-variable`, `G2`; prefix exported globals instead).
 * ✅ **CORRECT**:
   ```ppl
   EXPORT MyFunction()
@@ -190,6 +190,12 @@ The HP Prime G2 PPL compiler is notoriously unforgiving. The compiler will rejec
   END;
   ```
 * **Partial fractions, `ilaplace` & improper systems:** Invert individual `partfrac` terms (avoid forcing a common denominator before `ilaplace`), use `quo`/`rem` polynomial long division so feedthrough `delta(t)` terms stay outside `(...)*u(t)`, and apply `CAS.exp2trig` when simplifying complex exponential transforms.
+
+### Rule 19: `EXPR("")` Fails & Non-`_P` Drawing Commands Use Plot Units (`G2`)
+* **`EXPR("")` (`ppl.expr-empty`, `G2`):** Passing an empty string literal or empty string variable to `EXPR()` fails at runtime.
+* **Plot units vs pixels (`interface.draw-units`, `G2`):** Non-`_P` drawing commands (`LINE`, `RECT`, `ARC`, `TEXTOUT`, `PIXON`, `BLIT`, `DIMGROB`) interpret coordinates in plot-window units (`-15.9..15.9` by `-10.9..10.9` on a reset calculator, origin at screen center) rather than pixels (`0..319` by `0..239`). Always use the `_P` variants for pixel drawing (`RECT_P`, `TEXTOUT_P`, `DIMGROB_P`, etc.).
+
+*(Platform provenance labels `G2` and `emulator` in Rules 2, 4, and 19 are adapted from `JordiRigau/hp-prime-kit`, MIT License, Copyright (c) 2026 Jordi Rigau.)*
 
 ---
 

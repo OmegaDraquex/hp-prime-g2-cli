@@ -2,15 +2,17 @@
 
 ## Zero-to-Testing Quickstart (Fresh Clone)
 1. **Cross-platform (`Python >= 3.10`):** `hpprime`, `tools/test_ppl_syntax.py`, and the offline `unittest` suite work on Windows, Linux, and macOS (`pip install -e .`). On Windows, run `.\scripts\setup_env.ps1` (creates `.venv`, installs `hpprime[emu]`, installs `HP.PrimeVirtualCalculator` via `winget` if missing, and runs tests; pass `-SkipEmulator` in headless/CI environments). `scripts/setup_env.ps1` and `tools/emu_driver.py` are Windows-only (`HPPrime.exe`).
-2. Lint & AST-check any PPL file: `.\.venv\Scripts\python.exe tools\test_ppl_syntax.py <file.ppl>`
-3. Run offline & syntax regression suite: `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`
-4. Compile-check and live-test in the Virtual Calculator (`HPPrime.exe`): `.\.venv\Scripts\python.exe tools\emu_driver.py ...` (see `.agents/skills/hp-prime-ppl-dev/SKILL.md`).
-5. Flash to physical HP Prime G2 over USB HID (close **HP Connectivity Kit** first): `.\.venv\Scripts\hpprime.exe send <file.ppl> --name <NAME> --verify`
+2. Lint & AST-check any PPL file: `.\.venv\Scripts\hpprime.exe lint <file.ppl>` (or `.\.venv\Scripts\python.exe tools\test_ppl_syntax.py <file.ppl>`)
+3. Run pure-PPL code locally on the PC interpreter: `.\.venv\Scripts\hpprime.exe run <file.ppl> --call "MYFUNC(1)"`
+4. Check environment & USB G2 readiness: `.\.venv\Scripts\hpprime.exe doctor`
+5. Run offline & syntax regression suite: `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`
+6. Compile-check and live-test in the Virtual Calculator (`HPPrime.exe`): `.\.venv\Scripts\python.exe tools\emu_driver.py ...` (also supports `install <file-or-.hpappdir>` and `pull-mat M9 -o M9.hpmat`; see `.agents/skills/hp-prime-ppl-dev/SKILL.md` and `docs/llms.txt`).
+7. Flash to physical HP Prime G2 over USB HID (close **HP Connectivity Kit** first): `.\.venv\Scripts\hpprime.exe send <file.ppl> --name <NAME> --verify --lint` (or capture LCD / send keys via `hpprime screen`, `hpprime press`, `hpprime type`).
 
 ## Inviolable HP PPL + CAS Compiler & Runtime Rules (Firmware 2.4.2+)
 - **Indexing:** Lists, matrices, and strings are **1-based** and indexed with **parentheses** `L(i)`, NEVER square brackets `L[i]` (`[ ]` is only for matrix literals). Never index a call directly (`F()(i)` -> store in a variable first).
 - **Control Flow:** `ELSEIF` and `ELIF` do NOT exist. Use nested `IF ... THEN ... ELSE ... END;` or `CASE ... END;`. Every block terminator must end with `END;`. `IFERR` is disallowed in strict AST checks (`tools\test_ppl_syntax.py`); validate inputs upfront instead.
-- **Variables, Naming & Limits:** All `LOCAL` declarations must appear immediately after `BEGIN` before any executable code, with `<= 8` variables per `LOCAL` line (prefer `<= 6`) and **`<= 32` total locals per function**. Never start identifiers with `_`. Use `:=` for assignment (`=` is equality only). Source must be strict ASCII (`<= 127`).
+- **Variables, Naming & Limits:** All `LOCAL` declarations must appear immediately after `BEGIN` before any executable code (`tools\test_ppl_syntax.py` enforces `[local-first]`, though G2 `2.4.15515` allows block-scoped `LOCAL`), with `<= 8` variables per `LOCAL` or `EXPORT` line (prefer `<= 6`) and **`<= 32` total locals per function**. Never export Home variables `A`/`Y`/`Z`, never start identifiers with `_`, never pass `""` to `EXPR()`, and use `_P` drawing variants for pixel coordinates (`RECT_P`, `TEXTOUT_P`, etc.). Use `:=` for assignment (`=` is equality only). Source must be strict ASCII (`<= 127`).
 - **Home Launch & Terminal Timing:** Zero-argument `EXPORT` functions run from Home WITHOUT parentheses (`MYPROG`, not `MYPROG()`). When transitioning directly from `CHOOSE` to `PRINT(...)` (no intermediate `INPUT`), call `WAIT(0.15)` before the first `PRINT` so Terminal output isn't clipped/dropped.
 - **CAS String Parsing (`ParseCAS`):** Never call Home `EXPR(str)` on strings containing lowercase CAS variables (`x`, `y`, `t`) — Home mode throws `Error: Syntax Error`. Always parse dynamic CAS formulas via:
   ```ppl

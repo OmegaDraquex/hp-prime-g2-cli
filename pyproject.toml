@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "CLI tool for communicating with the HP Prime G2 graphing calculator over USB HID"
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.10"
 classifiers = [
     "Operating System :: OS Independent",
@@ -39,3 +39,6 @@ hpprime = "hpprime.cli:main"
 
 [tool.setuptools]
 packages = ["hpprime"]
+
+[tool.setuptools.package-data]
+hpprime = ["templates/*.hpprgm", "templates/app/*"]
