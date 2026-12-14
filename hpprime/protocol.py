@@ -11,11 +11,23 @@ import time
 
 import hid
 
+from hpprime.errors import (
+    USBDeviceBusyError,
+    USBDeviceNotFoundError,
+    USBUpdateModeError,
+)
 from hpprime.files import (
+    TYPE_LIST,
+    TYPE_MATRIX,
     TYPE_PROGRAM,
+    PrimeAppObject,
     PrimeObject,
     decode_f7_message,
+    encode_app_object,
     encode_delete_object,
+    encode_f7_object,
+    encode_list_object,
+    encode_matrix_object,
     encode_ppl_program,
 )
 from hpprime.remote import (
@@ -28,6 +40,8 @@ from hpprime.remote import (
     key_code,
     key_frame,
     keys_for_text,
+    read_png,
+    to_rgb,
 )
 
 
@@ -85,11 +99,17 @@ def _hid_open_hint(platform: str | None = None) -> str:
     return "Make sure HP Connectivity Kit is closed and verify OS USB HID permissions."
 
 
+USB_VID = 0x03F0
+USB_PID = 0x2441
+USB_PID_UPDATE = 0x2541
+
+
 class HPPrimeG2:
     """Context-managed USB HID client for the HP Prime G2 (VID=0x03F0, PID=0x2441)."""
 
-    VID = 0x03F0
-    PID = 0x2441
+    VID = USB_VID
+    PID = USB_PID
+    PID_UPDATE = USB_PID_UPDATE
     REPORT_SIZE = 1024
 
     def __init__(self) -> None:
@@ -109,8 +129,16 @@ class HPPrimeG2:
         """Open the USB HID handle to the connected HP Prime G2."""
         devices = hid.enumerate(self.VID, self.PID)
         if not devices:
-            raise RuntimeError(
-                "HP Prime G2 (VID=0x03F0, PID=0x2441) not found on USB HID. "
+            update_devices = hid.enumerate(self.VID, self.PID_UPDATE)
+            if update_devices:
+                raise USBUpdateModeError(
+                    "HP Prime G2 detected in firmware-update/recovery mode "
+                    f"(VID=0x{self.VID:04X}, PID=0x{self.PID_UPDATE:04X}). "
+                    "Reboot the calculator into normal OS mode (PID=0x2441) or finish recovery "
+                    "via HP Connectivity Kit."
+                )
+            raise USBDeviceNotFoundError(
+                f"HP Prime G2 (VID=0x{self.VID:04X}, PID=0x{self.PID:04X}) not found on USB HID. "
                 "Check the USB cable and make sure the calculator is awake."
             )
 
@@ -118,7 +146,7 @@ class HPPrimeG2:
         try:
             dev.open_path(devices[0]["path"])
         except OSError as exc:
-            raise RuntimeError(
+            raise USBDeviceBusyError(
                 f"Unable to open HP Prime G2 HID device: {exc}. {_hid_open_hint()}"
             ) from exc
         self._dev = dev
@@ -318,6 +346,54 @@ class HPPrimeG2:
         wire_msg = encode_ppl_program(name, source, compress=compress)
         self.send_message(wire_msg, timeout_ms=timeout_ms)
 
+    def send_object(
+        self,
+        file_type: int,
+        name: str,
+        body: bytes,
+        *,
+        compress: bool | None = None,
+        timeout_ms: int = 5000,
+    ) -> None:
+        """Encode and send an arbitrary 0xF7 object to the calculator."""
+        wire_msg = encode_f7_object(file_type, name, body, compress=compress)
+        self.send_message(wire_msg, timeout_ms=timeout_ms)
+
+    def send_app(
+        self,
+        app: PrimeAppObject,
+        *,
+        compress: bool | None = True,
+        timeout_ms: int = 10000,
+    ) -> None:
+        """Encode and send a 0x02 App directory object to the calculator."""
+        wire_msg = encode_app_object(app, compress=compress)
+        self.send_message(wire_msg, timeout_ms=timeout_ms)
+
+    def send_matrix(
+        self,
+        name: str,
+        hpmat_bytes: bytes,
+        *,
+        compress: bool | None = None,
+        timeout_ms: int = 5000,
+    ) -> None:
+        """Encode and send a 0x04 Matrix (.hpmat) object to the calculator."""
+        wire_msg = encode_matrix_object(name, hpmat_bytes, compress=compress)
+        self.send_message(wire_msg, timeout_ms=timeout_ms)
+
+    def send_list(
+        self,
+        name: str,
+        hplist_bytes: bytes,
+        *,
+        compress: bool | None = None,
+        timeout_ms: int = 5000,
+    ) -> None:
+        """Encode and send a 0x03 List (.hplist) object to the calculator."""
+        wire_msg = encode_list_object(name, hplist_bytes, compress=compress)
+        self.send_message(wire_msg, timeout_ms=timeout_ms)
+
     def delete_object(
         self,
         name: str,
@@ -399,6 +475,12 @@ class HPPrimeG2:
         """Capture the calculator screen and return ``(width, height, rgb_png_bytes)``."""
         raw_png = self.capture_screen_raw(timeout_ms=timeout_ms)
         return convert_g2_screen_png(raw_png)
+
+    def capture_screen_rgb(self, *, timeout_ms: int = 8000) -> tuple[int, int, list[bytes]]:
+        """Capture the calculator screen and return ``(width, height, rgb_rows)``."""
+        raw_png = self.capture_screen_raw(timeout_ms=timeout_ms)
+        width, height, rows = read_png(raw_png)
+        return width, height, to_rgb(rows, width)
 
     def press_keys(
         self, keys: Sequence[str | int], *, gap: float = KEY_GAP

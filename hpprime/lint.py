@@ -700,6 +700,7 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
             if (
                 cu not in KNOWN_PPL_BUILTINS
                 and cu not in KEYWORDS
+                and not re.fullmatch(r"[MLGZ][0-9]", cu)
                 and cname not in defined_funcs
                 and cname not in declared_forwards
                 and cname not in current_locals
@@ -722,7 +723,7 @@ def validate_ppl(source_code: str) -> tuple[list[str], list[str]]:
                     active_fn = pending_fn
                     active_fn_lines = [line]
                     pending_fn = None
-            elif tu in ("IF", "FOR", "WHILE", "CASE"):
+            elif tu in ("IF", "IFERR", "FOR", "WHILE", "CASE"):
                 block_stack.append((tu, line_num))
                 if in_func:
                     seen_code_in_func = True

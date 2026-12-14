@@ -167,10 +167,14 @@ class TestCLICommands(unittest.TestCase):
             "screen",
             "press",
             "type",
+            "eval",
             "run",
             "compare",
             "lint",
             "doctor",
+            "backup",
+            "restore",
+            "mcp",
             "prgm",
             "app",
             "matrix",
@@ -232,7 +236,7 @@ class TestCLICommands(unittest.TestCase):
                 encoding="utf-8",
             )
             r_lint_bad = runner.invoke(main, ["lint", str(bad_ppl)])
-            self.assertEqual(r_lint_bad.exit_code, 1, r_lint_bad.output)
+            self.assertEqual(r_lint_bad.exit_code, 2, r_lint_bad.output)
             self.assertIn("[invalid-keyword]", r_lint_bad.output)
 
             # send --lint aborts before opening USB on lint error

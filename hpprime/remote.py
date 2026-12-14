@@ -258,3 +258,76 @@ def convert_g2_screen_png(raw_png: bytes) -> tuple[int, int, bytes]:
     width, height, rows = read_png(raw_png)
     rgb_rows = to_rgb(rows, width)
     return width, height, encode_rgb_png(width, height, rgb_rows)
+
+
+def read_rgb_png(data: bytes) -> tuple[int, int, list[bytes]]:
+    """Decode an 8-bit RGB/RGBA PNG or G2 16-bit greyscale PNG into 8-bit RGB scanlines."""
+    if data[:8] != PNG_SIG:
+        raise RemoteError("not a PNG")
+    position = 8
+    idat = bytearray()
+    width: int | None = None
+    height: int | None = None
+    depth = colour = interlace = -1
+    try:
+        while position < len(data):
+            size, kind = struct.unpack(">I4s", data[position : position + 8])
+            chunk = data[position + 8 : position + 8 + size]
+            position += 12 + size
+            if kind == b"IHDR":
+                width, height, depth, colour, _, _, interlace = struct.unpack(
+                    ">IIBBBBB", chunk
+                )
+            elif kind == b"IDAT":
+                idat.extend(chunk)
+            elif kind == b"IEND":
+                break
+        if (depth, colour, interlace) == (16, 0, 0):
+            w16, h16, rows16 = read_png(data)
+            return w16, h16, to_rgb(rows16, w16)
+        if interlace != 0 or depth != 8 or colour not in (2, 6):
+            raise RemoteError(
+                f"unsupported PNG format: depth={depth}, colour={colour}, interlace={interlace}"
+            )
+        raw = zlib.decompress(bytes(idat))
+    except (struct.error, zlib.error) as exc:
+        raise RemoteError(f"the picture is damaged: {exc}") from exc
+
+    if width is None or height is None:
+        raise RemoteError("the picture has no header")
+    bpp = 3 if colour == 2 else 4
+    stride = width * bpp
+    if len(raw) != height * (stride + 1):
+        raise RemoteError(
+            f"the picture is {len(raw)} bytes, not the {height * (stride + 1)} its header says"
+        )
+
+    rows: list[bytes] = []
+    previous = bytearray(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        filter_kind = raw[start]
+        row = bytearray(raw[start + 1 : start + 1 + stride])
+        for i in range(stride):
+            a = row[i - bpp] if i >= bpp else 0
+            b = previous[i]
+            if filter_kind == 1:
+                row[i] = (row[i] + a) & 255
+            elif filter_kind == 2:
+                row[i] = (row[i] + b) & 255
+            elif filter_kind == 3:
+                row[i] = (row[i] + (a + b) // 2) & 255
+            elif filter_kind == 4:
+                c = previous[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                row[i] = (row[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        if bpp == 4:
+            rgb_row = bytearray(width * 3)
+            for x in range(width):
+                rgb_row[3 * x : 3 * x + 3] = row[4 * x : 4 * x + 3]
+            rows.append(bytes(rgb_row))
+        else:
+            rows.append(bytes(row))
+        previous = row
+    return width, height, rows

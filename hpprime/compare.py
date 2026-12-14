@@ -1,12 +1,16 @@
 # Adapted from JordiRigau/hp-prime-kit (MIT License, Copyright (c) 2026 Jordi Rigau)
-"""Compare PC-side PPL interpreter results against HP Prime .hpmat calculator outputs."""
+# 320x240 RGB565 screen diffing adapted from
+# golba98/hp-prime-emulator (MIT License, Copyright (c) 2024 golba98).
+"""Compare PC-side PPL interpreter results and 320x240 RGB565 calculator screen captures."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Sequence
 
-from hpprime import hpprgm
+from hpprime import hpprgm, remote
 from hpprime.interp import Machine, evaluate_expression
 from hpprime.numbers import read_hpmat
 
@@ -71,7 +75,7 @@ def here(
         except Exception as exc:
             out.append((expr, None, str(exc)))
             continue
-        if isinstance(value, (float, int)) and not isinstance(value, bool):
+        if isinstance(value, (float, int, Decimal)) and not isinstance(value, bool):
             out.append((expr, float(value), None))
         else:
             out.append((expr, None, f"not a number: {value!r}"))
@@ -150,3 +154,144 @@ def format_report(
     else:
         lines.append(f"{len(rows)} call(s), all agreeing.")
     return "\n".join(lines), bad
+
+
+# ------------------------------------------------------------------
+# 320x240 RGB565 screen diffing
+# Adapted from golba98/hp-prime-emulator (MIT License, Copyright (c) 2024 golba98)
+# ------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class ScreenDiffResult:
+    """Result of comparing two HP Prime screen images in RGB565 space."""
+
+    equal: bool
+    dimensions_equal: bool
+    width: int
+    height: int
+    total_pixels: int
+    diff_pixels: int
+    diff_percent: float
+    first_diff: tuple[int, int] | None
+    bbox: tuple[int, int, int, int] | None
+    max_channel_diff: int
+    diff_png: bytes | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "equal": self.equal,
+            "dimensions_equal": self.dimensions_equal,
+            "width": self.width,
+            "height": self.height,
+            "total_pixels": self.total_pixels,
+            "diff_pixels": self.diff_pixels,
+            "diff_percent": round(self.diff_percent, 4),
+            "first_diff": list(self.first_diff) if self.first_diff is not None else None,
+            "bbox": list(self.bbox) if self.bbox is not None else None,
+            "max_channel_diff": self.max_channel_diff,
+        }
+
+
+def rgb888_to_rgb565(r: int, g: int, b: int) -> int:
+    """Quantize 8-bit RGB channels to 16-bit RGB565."""
+    return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3)
+
+
+def _as_rgb_image(
+    img: bytes | str | Path | tuple[int, int, list[bytes]],
+) -> tuple[int, int, list[bytes]]:
+    if isinstance(img, tuple):
+        return img
+    if isinstance(img, (str, Path)):
+        return remote.read_rgb_png(Path(img).read_bytes())
+    return remote.read_rgb_png(img)
+
+
+def diff_screens_rgb565(
+    img_a: bytes | str | Path | tuple[int, int, list[bytes]],
+    img_b: bytes | str | Path | tuple[int, int, list[bytes]],
+    *,
+    make_diff_png: bool = False,
+) -> ScreenDiffResult:
+    """Compare two calculator screenshots in exact RGB565 space and optionally render a magenta diff PNG."""
+    wa, ha, rows_a = _as_rgb_image(img_a)
+    wb, hb, rows_b = _as_rgb_image(img_b)
+
+    if wa != wb or ha != hb:
+        total = max(wa * ha, wb * hb)
+        return ScreenDiffResult(
+            equal=False,
+            dimensions_equal=False,
+            width=max(wa, wb),
+            height=max(ha, hb),
+            total_pixels=total,
+            diff_pixels=total,
+            diff_percent=100.0 if total else 0.0,
+            first_diff=None,
+            bbox=None,
+            max_channel_diff=255,
+            diff_png=None,
+        )
+
+    diff_pixels = 0
+    first_diff: tuple[int, int] | None = None
+    min_x = wa
+    min_y = ha
+    max_x = -1
+    max_y = -1
+    max_ch = 0
+    diff_rows: list[bytes] = []
+
+    for y in range(ha):
+        ra_row = rows_a[y]
+        rb_row = rows_b[y]
+        out_row = bytearray(wa * 3) if make_diff_png else None
+        for x in range(wa):
+            idx = 3 * x
+            r1, g1, b1 = ra_row[idx], ra_row[idx + 1], ra_row[idx + 2]
+            r2, g2, b2 = rb_row[idx], rb_row[idx + 1], rb_row[idx + 2]
+            if rgb888_to_rgb565(r1, g1, b1) != rgb888_to_rgb565(r2, g2, b2):
+                diff_pixels += 1
+                if first_diff is None:
+                    first_diff = (x, y)
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+                ch = max(abs(r1 - r2), abs(g1 - g2), abs(b1 - b2))
+                if ch > max_ch:
+                    max_ch = ch
+                if out_row is not None:
+                    out_row[idx] = 255
+                    out_row[idx + 1] = 0
+                    out_row[idx + 2] = 255
+            elif out_row is not None:
+                lum = (r1 * 30 + g1 * 59 + b1 * 11) // 285
+                out_row[idx] = lum
+                out_row[idx + 1] = lum
+                out_row[idx + 2] = lum
+        if out_row is not None:
+            diff_rows.append(bytes(out_row))
+
+    total_pixels = wa * ha
+    diff_pct = (diff_pixels / total_pixels * 100.0) if total_pixels else 0.0
+    bbox = (min_x, min_y, max_x, max_y) if diff_pixels > 0 else None
+    diff_png = remote.encode_rgb_png(wa, ha, diff_rows) if make_diff_png else None
+    return ScreenDiffResult(
+        equal=diff_pixels == 0,
+        dimensions_equal=True,
+        width=wa,
+        height=ha,
+        total_pixels=total_pixels,
+        diff_pixels=diff_pixels,
+        diff_percent=diff_pct,
+        first_diff=first_diff,
+        bbox=bbox,
+        max_channel_diff=max_ch,
+        diff_png=diff_png,
+    )

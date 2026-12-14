@@ -1,13 +1,22 @@
 # Adapted from JordiRigau/hp-prime-kit (MIT License, Copyright (c) 2026 Jordi Rigau)
+# 12-digit BCD semantics and Pratt-parser edge cases adapted from
+# golba98/hp-prime-emulator (MIT License, Copyright (c) 2024 golba98).
 """Zero-dependency PC-side HP PPL interpreter for testing .ppl and .hpprgm files."""
 
 from __future__ import annotations
 
+from decimal import Decimal, InvalidOperation
 import math
 from pathlib import Path
 import re
 
-from hpprime import hpprgm
+from hpprime import bcd, hpprgm
+
+_NUM_TYPES = (int, float, Decimal)
+
+
+def _is_num(v: object) -> bool:
+    return isinstance(v, _NUM_TYPES) and not isinstance(v, bool)
 
 
 class PPLError(Exception):
@@ -29,16 +38,22 @@ OPERATORS = [
     "==",
     "<>",
     "!=",
+    "\u2260",
     "<=",
+    "\u2264",
     ">=",
+    "\u2265",
     "=>",
     "\u25b6",
     "&&",
     "||",
     "+",
     "-",
+    "\u2212",
     "*",
+    "\u00d7",
     "/",
+    "\u00f7",
     "^",
     "<",
     ">",
@@ -51,12 +66,25 @@ OPERATORS = [
     ",",
     ";",
     "=",
+    "!",
+    "\u00b2",
+    "\u00b3",
+    "\u221a",
 ]
+
+_OP_NORMALIZE = {
+    "\u2212": "-",
+    "\u00d7": "*",
+    "\u00f7": "/",
+    "\u2260": "!=",
+    "\u2264": "<=",
+    "\u2265": ">=",
+}
 
 CLOSERS = ("END", "ELSE", "UNTIL", "THEN", "DEFAULT")
 
-INFIX_WORDS = ("MOD", "NTHROOT")
-INFIX_EXAMPLE = {"MOD": "9 MOD 4", "NTHROOT": "3 NTHROOT 8"}
+INFIX_WORDS = ("MOD", "DIV", "NTHROOT")
+INFIX_EXAMPLE = {"MOD": "9 MOD 4", "DIV": "9 DIV 4", "NTHROOT": "3 NTHROOT 8"}
 
 HOME_VARIABLE = re.compile(r"^([A-Z]|\u03b8|[LMGZ][0-9])$")
 EXPORT_REFUSED = ("A", "Y", "Z")
@@ -180,10 +208,20 @@ def lex(text: str) -> list[Tok]:
             toks.append(Tok("STR", "".join(buf), line))
             i = j + 1
             continue
-        if c.isdigit() or (c == "." and i + 1 < n and text[i + 1].isdigit()):
-            m = re.match(r"\d*\.?\d*(?:[eE][+-]?\d+)?", text[i:])
+        if ("0" <= c <= "9") or (c == "." and i + 1 < n and ("0" <= text[i + 1] <= "9")):
+            m = re.match(r"[0-9]*\.?[0-9]*(?:[eE][+-]?[0-9]+)?", text[i:])
             raw = m.group(0) if m else ""
-            toks.append(Tok("NUM", float(raw), line))
+            try:
+                d_val = Decimal(raw)
+            except InvalidOperation as exc:
+                raise PPLError(f"line {line}: invalid numeric literal {raw!r}") from exc
+            if d_val == 0:
+                num_val: float | Decimal = 0.0
+            elif -307 <= d_val.adjusted() <= 307:
+                num_val = float(raw)
+            else:
+                num_val = d_val
+            toks.append(Tok("NUM", num_val, line))
             i += len(raw)
             continue
         if c.isalpha() or c == "_":
@@ -200,7 +238,7 @@ def lex(text: str) -> list[Tok]:
             continue
         for op in OPERATORS:
             if text.startswith(op, i):
-                toks.append(Tok("OP", op, line))
+                toks.append(Tok("OP", _OP_NORMALIZE.get(op, op), line))
                 i += len(op)
                 break
         else:
@@ -577,9 +615,11 @@ class Parser:
 
     def _or_expr(self):
         n = self._and_expr()
-        while self.at("KW", "OR") or self.at("OP", "||"):
+        while self.at("KW", "OR") or self.at("KW", "XOR") or self.at("OP", "||"):
+            tk = self.t[self.i]
             self.i += 1
-            n = ("bin", "OR", n, self._and_expr())
+            op = "XOR" if tk.kind == "KW" and tk.val == "XOR" else "OR"
+            n = ("bin", op, n, self._and_expr())
         return n
 
     def _and_expr(self):
@@ -624,7 +664,7 @@ class Parser:
         while True:
             if self.at("OP") and self.peek().val in ("*", "/"):
                 op = str(self.take("OP").val)
-            elif self.at("ID") and self.peek().val == "MOD":
+            elif self.at("ID") and self.peek().val in ("MOD", "DIV"):
                 op = str(self.take("ID").val)
             else:
                 break
@@ -656,16 +696,25 @@ class Parser:
 
     def _postfix(self):
         n = self._primary()
-        while self.at("OP", "("):
-            self.take("OP", "(")
-            args = []
-            if not self.at("OP", ")"):
-                while True:
-                    args.append(self.expr())
-                    if not self.accept("OP", ","):
-                        break
-            self.take("OP", ")")
-            n = n if n[0] == "uncovered" else ("call", n, args)
+        while True:
+            if self.at("OP", "("):
+                self.take("OP", "(")
+                args = []
+                if not self.at("OP", ")"):
+                    while True:
+                        args.append(self.expr())
+                        if not self.accept("OP", ","):
+                            break
+                self.take("OP", ")")
+                n = n if n[0] == "uncovered" else ("call", n, args)
+            elif self.accept("OP", "!"):
+                n = n if n[0] == "uncovered" else ("un", "!", n)
+            elif self.accept("OP", "\u00b2"):
+                n = n if n[0] == "uncovered" else ("bin", "^", n, ("num", 2.0))
+            elif self.accept("OP", "\u00b3"):
+                n = n if n[0] == "uncovered" else ("bin", "^", n, ("num", 3.0))
+            else:
+                break
         return n
 
     def used(self, tk: Tok) -> None:
@@ -674,6 +723,8 @@ class Parser:
 
     def _primary(self):
         tk = self.peek()
+        if self.accept("OP", "\u221a"):
+            return ("call", ("var", "SQRT"), [self._postfix()])
         if tk.kind == "NUM":
             self.i += 1
             return ("num", tk.val)
@@ -773,7 +824,7 @@ def _endless(word: str) -> str:
 
 
 def _kind(v: object) -> str:
-    if isinstance(v, bool) or isinstance(v, (int, float)):
+    if isinstance(v, bool) or _is_num(v):
         return "a number"
     if isinstance(v, str):
         return "a string"
@@ -784,22 +835,26 @@ def _kind(v: object) -> str:
     return f"a {type(v).__name__}"
 
 
-def _nthroot(n: object, x: object) -> float:
-    if not (isinstance(n, float) and isinstance(x, float)):
+def _nthroot(n: object, x: object, *, use_bcd: bool = False):
+    if not (_is_num(n) and _is_num(x)):
         raise Unsupported(f"NTHROOT between {_kind(n)} and {_kind(x)} is not covered")
     if n <= 0 or (x < 0 and n != int(n)):
         raise Unsupported(f"{n!r} NTHROOT {x!r} has not been measured")
     if x < 0:
         if int(n) % 2 == 0:
             raise PPLError("an even root of a negative number is refused while HComplex is 0")
-        return -((-x) ** (1.0 / n))
-    return x ** (1.0 / n)
+        if use_bcd:
+            return bcd.bcd_neg(bcd.bcd_pow(bcd.bcd_neg(x), bcd.bcd_div(1, n)))
+        return -((-float(x)) ** (1.0 / float(n)))
+    if use_bcd:
+        return bcd.bcd_pow(x, bcd.bcd_div(1, n))
+    return float(x) ** (1.0 / float(n))
 
 
 def _truth(v: object) -> bool:
     if isinstance(v, bool):
         return v
-    if isinstance(v, (int, float)):
+    if _is_num(v):
         return v != 0
     if isinstance(v, (list, str)):
         return len(v) > 0
@@ -828,7 +883,8 @@ class _Return(Exception):
 class Machine:
     """In-memory HP PPL virtual machine for testing programs on a PC."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, bcd: bool = True) -> None:
+        self.bcd = bcd
         self.funcs: dict[str, tuple[list[str], list]] = {}
         self.globals_: dict[str, object] = {}
         self.io: list[tuple[str, list[object]]] = []
@@ -1053,7 +1109,14 @@ class Machine:
 
     def evaluate(self, e, frame: dict[str, object]) -> object:
         kind = e[0]
-        if kind in ("num", "str"):
+        if kind == "num":
+            if self.bcd:
+                try:
+                    return bcd.bcd_quantize(e[1])
+                except (OverflowError, ValueError) as exc:
+                    raise PPLError(str(exc)) from exc
+            return float(e[1])
+        if kind == "str":
             return e[1]
         if kind == "var":
             name = e[1]
@@ -1075,10 +1138,23 @@ class Machine:
         if kind == "un":
             v = self.evaluate(e[2], frame)
             if e[1] == "-":
+                if self.bcd and _is_num(v):
+                    try:
+                        return bcd.bcd_neg(v)
+                    except OverflowError as exc:
+                        raise PPLError(str(exc)) from exc
                 try:
                     return -v
                 except PYTHON_FAILURES:
                     raise Unsupported(f"a minus sign before {_kind(v)} is not covered")
+            if e[1] == "!":
+                if not _is_num(v) or v < 0 or v != int(v):
+                    raise PPLError("factorial requires a non-negative integer")
+                n_int = int(v)
+                if n_int > (253 if self.bcd else 170):
+                    raise PPLError("numeric overflow")
+                fact = math.factorial(n_int)
+                return bcd.bcd_quantize(fact) if self.bcd else float(fact)
             return 0.0 if _truth(v) else 1.0
         if kind == "bin":
             return self._bin(e[1], e[2], e[3], frame)
@@ -1101,6 +1177,12 @@ class Machine:
                 if (_truth(self.evaluate(ia, frame)) or _truth(self.evaluate(ib, frame)))
                 else 0.0
             )
+        if op == "XOR":
+            return (
+                1.0
+                if (_truth(self.evaluate(ia, frame)) != _truth(self.evaluate(ib, frame)))
+                else 0.0
+            )
         a, b = self.evaluate(ia, frame), self.evaluate(ib, frame)
         try:
             return self._arith(op, a, b)
@@ -1110,35 +1192,87 @@ class Machine:
     def _arith(self, op: str, a, b):
         if op == "MOD":
             return self._builtin("MOD", [a, b])
+        if op == "DIV":
+            if not (_is_num(a) and _is_num(b)):
+                raise Unsupported(f"DIV between {_kind(a)} and {_kind(b)} is not covered")
+            if b == 0:
+                raise PPLError("division by zero")
+            if self.bcd:
+                try:
+                    return bcd.bcd_int_div(a, b)
+                except (OverflowError, ZeroDivisionError, ValueError) as exc:
+                    raise PPLError(str(exc)) from exc
+            return float(int(float(a) / float(b)))
         if op == "NTHROOT":
-            return _nthroot(a, b)
+            return _nthroot(a, b, use_bcd=self.bcd)
         if op == "+":
             if isinstance(a, str) or isinstance(b, str):
                 return _as_text(a) + _as_text(b)
             if isinstance(a, list) and isinstance(b, list):
                 return a + b
+            if self.bcd and _is_num(a) and _is_num(b):
+                try:
+                    return bcd.bcd_add(a, b)
+                except OverflowError as exc:
+                    raise PPLError(str(exc)) from exc
             return a + b
         if op == "-":
+            if self.bcd and _is_num(a) and _is_num(b):
+                try:
+                    return bcd.bcd_sub(a, b)
+                except OverflowError as exc:
+                    raise PPLError(str(exc)) from exc
             return a - b
         if op == "*":
+            if self.bcd and _is_num(a) and _is_num(b):
+                try:
+                    return bcd.bcd_mul(a, b)
+                except OverflowError as exc:
+                    raise PPLError(str(exc)) from exc
             return a * b
         if op == "/":
             if b == 0:
                 raise PPLError("division by zero")
+            if self.bcd and _is_num(a) and _is_num(b):
+                try:
+                    return bcd.bcd_div(a, b)
+                except (OverflowError, ZeroDivisionError) as exc:
+                    raise PPLError(str(exc)) from exc
             return a / b
         if op == "^":
+            if self.bcd and _is_num(a) and _is_num(b):
+                try:
+                    return bcd.bcd_pow(a, b)
+                except (OverflowError, ZeroDivisionError, ValueError) as exc:
+                    raise PPLError(str(exc)) from exc
             return a ** b
         if op in ("==", "="):
+            if _is_num(a) and _is_num(b):
+                if self.bcd:
+                    return 1.0 if bcd.to_decimal(a) == bcd.to_decimal(b) else 0.0
+                return 1.0 if a == b else 0.0
             return 1.0 if a == b else 0.0
         if op in ("<>", "!="):
+            if _is_num(a) and _is_num(b):
+                if self.bcd:
+                    return 1.0 if bcd.to_decimal(a) != bcd.to_decimal(b) else 0.0
+                return 1.0 if a != b else 0.0
             return 1.0 if a != b else 0.0
         if op == "<":
+            if _is_num(a) and _is_num(b) and self.bcd:
+                return 1.0 if bcd.to_decimal(a) < bcd.to_decimal(b) else 0.0
             return 1.0 if a < b else 0.0
         if op == "<=":
+            if _is_num(a) and _is_num(b) and self.bcd:
+                return 1.0 if bcd.to_decimal(a) <= bcd.to_decimal(b) else 0.0
             return 1.0 if a <= b else 0.0
         if op == ">":
+            if _is_num(a) and _is_num(b) and self.bcd:
+                return 1.0 if bcd.to_decimal(a) > bcd.to_decimal(b) else 0.0
             return 1.0 if a > b else 0.0
         if op == ">=":
+            if _is_num(a) and _is_num(b) and self.bcd:
+                return 1.0 if bcd.to_decimal(a) >= bcd.to_decimal(b) else 0.0
             return 1.0 if a >= b else 0.0
         raise Unsupported(f"operator {op}")
 
@@ -1269,6 +1403,8 @@ class Machine:
 def _as_text(v: object) -> str:
     if isinstance(v, str):
         return v
+    if isinstance(v, Decimal) and v == int(v) and abs(v) < Decimal("1e15"):
+        return str(int(v))
     if isinstance(v, float) and v == int(v) and abs(v) < 1e15:
         return str(int(v))
     if isinstance(v, list):
@@ -1313,17 +1449,23 @@ def _b_string(m: Machine, a: list[object]):
 def _b_round(m: Machine, a: list[object]):
     x = a[0]
     n = int(a[1]) if len(a) > 1 else 0
-    if not isinstance(x, float):
+    if not _is_num(x):
         raise Unsupported("ROUND of anything but a number is not covered")
+    if m.bcd:
+        try:
+            return bcd.bcd_round(x, n)
+        except (OverflowError, ValueError) as exc:
+            raise PPLError(str(exc)) from exc
+    xf = float(x)
     if n < 0:
-        if x == 0.0:
+        if xf == 0.0:
             return 0.0
         digits = -n
-        shift = digits - 1 - int(math.floor(math.log10(abs(x))))
+        shift = digits - 1 - int(math.floor(math.log10(abs(xf))))
         f = 10.0 ** shift
-        return math.floor(abs(x) * f + 0.5) / f * (1 if x >= 0 else -1)
+        return math.floor(abs(xf) * f + 0.5) / f * (1 if xf >= 0 else -1)
     f = 10.0 ** n
-    return math.floor(abs(x) * f + 0.5) / f * (1 if x >= 0 else -1)
+    return math.floor(abs(xf) * f + 0.5) / f * (1 if xf >= 0 else -1)
 
 
 def _as_matrix(v: object, who: str) -> Matrix:
@@ -1393,7 +1535,7 @@ def _b_sort(m: Machine, a: list[object]) -> list:
         return []
     if all(isinstance(x, str) for x in v):
         return sorted(v)
-    if all(isinstance(x, (float, int)) for x in v):
+    if all(_is_num(x) for x in v):
         return sorted(v)
     raise PPLError("SORT of a list mixing numbers and strings")
 
@@ -1494,38 +1636,65 @@ def _minmax(which: str):
                 raise Unsupported(f"{which} of a single value is not covered")
             if not v:
                 raise PPLError(f"{which} of an empty list")
-            if not all(isinstance(x, float) for x in v):
+            if not all(_is_num(x) for x in v):
                 raise Unsupported(f"{which} over a list that is not all numbers is not covered")
             return pick(v)
         if len(a) == 2 and all(isinstance(x, list) for x in a):
             if len(a[0]) != len(a[1]):
                 raise PPLError(f"{which} over two lists of different sizes")
-            if not all(isinstance(x, float) for x in a[0] + a[1]):
+            if not all(_is_num(x) for x in a[0] + a[1]):
                 raise Unsupported(f"{which} over lists that is not all numbers is not covered")
             return [pick(p, q) for p, q in zip(a[0], a[1])]
-        if all(isinstance(x, float) for x in a):
+        if all(_is_num(x) for x in a):
             return pick(a)
         raise Unsupported(f"{which} over these argument types is not covered")
 
     return fn
 
 
-def _b_log(m: Machine, a: list[object]) -> float:
+def _b_log(m: Machine, a: list[object]):
     if len(a) == 1:
+        if m.bcd:
+            try:
+                return bcd.bcd_log10(a[0])
+            except (OverflowError, ValueError) as exc:
+                raise PPLError(str(exc)) from exc
         return math.log10(a[0])
     if len(a) == 2:
+        if m.bcd:
+            try:
+                return bcd.bcd_log(a[0], a[1])
+            except (OverflowError, ValueError) as exc:
+                raise PPLError(str(exc)) from exc
         return math.log(a[0]) / math.log(a[1])
     raise Unsupported(f"LOG with {len(a)} arguments is not covered")
 
 
-def _b_mod(m: Machine, a: list[object]) -> float:
+def _b_mod(m: Machine, a: list[object]):
     x, b = a[0], a[1]
     if b == 0:
         raise PPLError("MOD by zero")
+    if m.bcd:
+        try:
+            return bcd.bcd_mod(x, b)
+        except (OverflowError, ZeroDivisionError, ValueError) as exc:
+            raise PPLError(str(exc)) from exc
     r = math.fmod(x, b)
     if r != 0 and (r < 0) != (b < 0):
         r += b
     return r
+
+
+def _b_bcd_math(fn_bcd, fn_float):
+    def wrapper(m: Machine, a: list[object]):
+        if m.bcd:
+            try:
+                return fn_bcd(a[0])
+            except (OverflowError, ValueError) as exc:
+                raise PPLError(str(exc)) from exc
+        return fn_float(a[0])
+
+    return wrapper
 
 
 BUILTINS = {
@@ -1534,18 +1703,18 @@ BUILTINS = {
     "EXPR": _b_expr,
     "STRING": _b_string,
     "ROUND": _b_round,
-    "ABS": lambda m, a: abs(a[0]),
+    "ABS": _b_bcd_math(bcd.bcd_abs, abs),
     "MIN": _minmax("MIN"),
     "MAX": _minmax("MAX"),
-    "IP": lambda m, a: float(int(a[0])),
-    "FP": lambda m, a: a[0] - float(int(a[0])),
-    "FLOOR": lambda m, a: float(math.floor(a[0])),
-    "CEILING": lambda m, a: float(math.ceil(a[0])),
+    "IP": _b_bcd_math(bcd.bcd_ip, lambda x: float(int(x))),
+    "FP": _b_bcd_math(bcd.bcd_fp, lambda x: x - float(int(x))),
+    "FLOOR": _b_bcd_math(bcd.bcd_floor, lambda x: float(math.floor(x))),
+    "CEILING": _b_bcd_math(bcd.bcd_ceil, lambda x: float(math.ceil(x))),
     "SIGN": lambda m, a: float((a[0] > 0) - (a[0] < 0)),
-    "SQRT": lambda m, a: math.sqrt(a[0]),
+    "SQRT": _b_bcd_math(bcd.bcd_sqrt, math.sqrt),
     "LOG": _b_log,
-    "LN": lambda m, a: math.log(a[0]),
-    "EXP": lambda m, a: math.exp(a[0]),
+    "LN": _b_bcd_math(bcd.bcd_ln, math.log),
+    "EXP": _b_bcd_math(bcd.bcd_exp, math.exp),
     "MOD": _b_mod,
     "RGB": lambda m, a: float(int(a[0]) * 65536 + int(a[1]) * 256 + int(a[2])),
     "CONCAT": lambda m, a: list(a[0]) + list(a[1]),
@@ -1582,6 +1751,8 @@ def format_value(v: object) -> str:
         return "[" + rows + "]"
     if isinstance(v, list):
         return "{" + ", ".join(format_value(x) for x in v) + "}"
+    if isinstance(v, Decimal):
+        return str(v.normalize() if v != 0 else "0")
     if isinstance(v, float):
         return repr(round(v, 10))
     return repr(v)

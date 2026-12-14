@@ -2,15 +2,115 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+import json
+import os
 from pathlib import Path
 import sys
 import time
+from typing import Any
 
 import click
 
-from hpprime import appdir, compare, doctor, hpprgm, interp, lint, numbers, remote
-from hpprime.files import TYPE_PROGRAM, decode_ppl_source
-from hpprime.protocol import HPPrimeG2
+from hpprime import (
+    appdir,
+    backup,
+    compare,
+    doctor,
+    eval_usb,
+    hpprgm,
+    interp,
+    lint,
+    mcp_server,
+    numbers,
+    remote,
+    screen_text,
+)
+from hpprime.errors import EXIT_ERROR, EXIT_LINT, EXIT_OK, EXIT_USB, USBDeviceError
+from hpprime.files import (
+    TYPE_APP,
+    TYPE_LIST,
+    TYPE_MATRIX,
+    TYPE_NOTE,
+    TYPE_PROGRAM,
+    decode_note_text,
+    decode_ppl_source,
+    load_hpappdir_for_wire,
+    parse_file_type,
+    parse_hpapp_body,
+    write_hpappdir_from_wire,
+)
+from hpprime.protocol import HPPrimeG2, USB_PID, USB_VID
+
+
+def _should_disable_color(as_json: bool = False) -> bool:
+    if as_json or os.environ.get("NO_COLOR"):
+        return True
+    try:
+        return not sys.stdout.isatty()
+    except Exception:
+        return True
+
+
+def _json_safe(v: object) -> object:
+    if isinstance(v, Decimal):
+        return float(v) if -307 <= v.adjusted() <= 307 else str(v)
+    if isinstance(v, interp.Matrix):
+        return [[_json_safe(c) for c in row] for row in v.rows]
+    if isinstance(v, list):
+        return [_json_safe(x) for x in v]
+    if isinstance(v, dict):
+        return {str(k): _json_safe(val) for k, val in v.items()}
+    return v
+
+
+def _emit_json(payload: dict[str, Any]) -> None:
+    click.echo(json.dumps(payload), color=False)
+
+
+def _classify_exc(exc: BaseException) -> tuple[int, str]:
+    if isinstance(exc, USBDeviceError):
+        return EXIT_USB, exc.error_type
+    if isinstance(exc, click.UsageError):
+        return EXIT_LINT, "usage_error"
+    if isinstance(exc, interp.PPLError):
+        msg = str(exc).lower()
+        if any(
+            k in msg
+            for k in (
+                "expected ",
+                "unexpected ",
+                "unterminated",
+                "does not compile",
+                "syntax",
+            )
+        ):
+            return EXIT_LINT, "syntax_error"
+        return EXIT_ERROR, "runtime_error"
+    return EXIT_ERROR, type(exc).__name__
+
+
+def _exit_error(
+    message: str,
+    *,
+    code: int = EXIT_ERROR,
+    as_json: bool = False,
+    error_type: str = "error",
+    extra: dict[str, Any] | None = None,
+) -> None:
+    if as_json:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "error": message,
+            "error_type": error_type,
+            "exit_code": code,
+        }
+        if extra:
+            payload.update(extra)
+        _emit_json(payload)
+    else:
+        click.echo(f"Error: {message}", err=True, color=False)
+    sys.exit(code)
 
 
 def _read_source_file(path: Path) -> str:
@@ -19,7 +119,7 @@ def _read_source_file(path: Path) -> str:
             text, _, _, _ = hpprgm.read(path.read_bytes())
             return text
         except hpprgm.UnexpectedFormat as exc:
-            raise click.ClickException(f"Could not read {path}: {exc}") from exc
+            raise ValueError(f"Could not read {path}: {exc}") from exc
     data = path.read_bytes()
     if data.startswith((b"\xff\xfe", b"\xfe\xff")):
         return data.decode("utf-16")
@@ -30,19 +130,63 @@ def _normalize_source(text: str) -> str:
     return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
 
 
-@click.group()
-def main() -> None:
-    """Send and inspect HP Prime G2 programs over USB HID without Connectivity Kit."""
+def _detect_send_type(path: Path, explicit_type: str | None) -> int:
+    if explicit_type is not None:
+        return parse_file_type(explicit_type)
+    if path.is_dir():
+        return TYPE_APP
+    suf = path.suffix.lower()
+    if suf in (".hpappdir", ".hpapp"):
+        return TYPE_APP
+    if suf == ".hpmat":
+        return TYPE_MATRIX
+    if suf == ".hplist":
+        return TYPE_LIST
+    if suf == ".hpnote":
+        return TYPE_NOTE
+    return TYPE_PROGRAM
+
+
+@click.group(context_settings={"help_option_names": ["-h", "--help"]})
+@click.pass_context
+def main(ctx: click.Context) -> None:
+    """Send, evaluate, and inspect HP Prime G2 programs/objects over USB HID.
+
+    Exit codes:
+      0  Success
+      1  General or runtime error
+      2  Lint, syntax, or usage error
+      3  USB device not found, locked by Connectivity Kit, or in update mode
+    """
+    ctx.color = not _should_disable_color()
 
 
 @main.command()
-def info() -> None:
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def info(as_json: bool) -> None:
     """Show connected HP Prime G2 hardware and firmware metadata."""
     try:
         with HPPrimeG2() as calc:
             dev = calc.get_info()
     except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "model": "HP Prime G2",
+                "vid": f"0x{USB_VID:04X}",
+                "pid": f"0x{USB_PID:04X}",
+                "firmware_version": dev.firmware_version,
+                "build_number": dev.build_number,
+                "serial_number": dev.serial_number,
+                "device_id": dev.device_id,
+                "protocol_version": dev.protocol_version,
+            }
+        )
+        return
 
     click.echo("Model:            HP Prime G2 (VID=0x03F0, PID=0x2441)")
     click.echo(f"Firmware:         {dev.firmware_version}")
@@ -54,17 +198,39 @@ def info() -> None:
 
 @main.command("list")
 @click.option("--all", "show_all", is_flag=True, help="Show all object types, not only PPL programs.")
-def list_cmd(show_all: bool) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def list_cmd(show_all: bool, as_json: bool) -> None:
     """List PPL programs (or all objects) currently on the calculator."""
     try:
         with HPPrimeG2() as calc:
             calc.connect()
             objects = calc.list_objects()
     except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
 
     if not show_all:
         objects = [obj for obj in objects if obj.file_type == TYPE_PROGRAM]
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "count": len(objects),
+                "objects": [
+                    {
+                        "name": obj.name,
+                        "file_type": obj.file_type,
+                        "type": obj.type_name,
+                        "bytes": len(obj.raw),
+                        "crc_ok": obj.crc_ok,
+                        "compressed": obj.compressed,
+                    }
+                    for obj in objects
+                ],
+            }
+        )
+        return
 
     if not objects:
         click.echo("No matching objects found.")
@@ -83,8 +249,9 @@ def list_cmd(show_all: bool) -> None:
 
 
 @main.command()
-@click.argument("filepath", type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--name", "prog_name", default=None, help="Program name on calculator (defaults to file stem).")
+@click.argument("filepath", type=click.Path(exists=True, dir_okay=True, path_type=Path))
+@click.option("--name", "prog_name", default=None, help="Object name on calculator (defaults to file/folder stem).")
+@click.option("--type", "obj_type", default=None, help="Object type override (program, app, matrix, list, note, ...).")
 @click.option(
     "--compress/--no-compress",
     default=None,
@@ -92,111 +259,333 @@ def list_cmd(show_all: bool) -> None:
 )
 @click.option("--verify", is_flag=True, help="Read back from calculator via 0xF9 to verify transfer.")
 @click.option("--lint", "run_lint", is_flag=True, help="Run the static PPL linter before sending; abort on errors.")
+@click.option(
+    "--backup/--no-backup",
+    "do_backup",
+    default=True,
+    show_default=True,
+    help="Pull and save a timestamped local backup before overwriting an existing object.",
+)
+@click.option(
+    "--backup-dir",
+    type=click.Path(file_okay=False, path_type=Path),
+    default=backup.DEFAULT_BACKUP_DIR,
+    show_default=True,
+    help="Directory where pre-overwrite backups are stored.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
 def send(
     filepath: Path,
     prog_name: str | None,
+    obj_type: str | None,
     compress: bool | None,
     verify: bool,
     run_lint: bool,
+    do_backup: bool,
+    backup_dir: Path,
+    as_json: bool,
 ) -> None:
-    """Send a PPL source file to the HP Prime G2."""
-    name = prog_name or filepath.stem
+    """Send a PPL source, .hpappdir/.hpapp, .hpmat, .hplist, or note to the HP Prime G2."""
     try:
-        source = _read_source_file(filepath)
-    except UnicodeDecodeError as exc:
-        raise click.ClickException(f"Could not decode {filepath}: {exc}") from exc
+        file_type = _detect_send_type(filepath, obj_type)
+    except ValueError as exc:
+        _exit_error(str(exc), code=EXIT_LINT, as_json=as_json, error_type="usage_error")
 
-    if run_lint:
-        errs, warns = lint.validate_ppl(source)
-        for w in warns:
-            click.echo(f"{filepath.name}: WARN: {w}", err=True)
-        for e in errs:
-            click.echo(f"{filepath.name}: ERROR: {e}", err=True)
-        if errs:
-            raise click.ClickException(
-                f"Lint failed with {len(errs)} error(s); nothing sent."
+    default_name = (
+        filepath.name[: -len(".hpappdir")]
+        if filepath.name.endswith(".hpappdir")
+        else filepath.stem
+    )
+    name = prog_name or default_name
+
+    source = ""
+    if file_type == TYPE_PROGRAM:
+        if filepath.is_dir():
+            _exit_error(
+                f"{filepath} is a directory; pass --type app for .hpappdir folders.",
+                code=EXIT_LINT,
+                as_json=as_json,
+                error_type="usage_error",
             )
+        try:
+            source = _read_source_file(filepath)
+        except (UnicodeDecodeError, ValueError) as exc:
+            _exit_error(f"Could not decode {filepath}: {exc}", code=EXIT_ERROR, as_json=as_json)
+
+        if run_lint:
+            errs, warns = lint.validate_ppl(source)
+            for w in warns:
+                click.echo(f"{filepath.name}: WARN: {w}", err=True, color=False)
+            for e in errs:
+                click.echo(f"{filepath.name}: ERROR: {e}", err=True, color=False)
+            if errs:
+                _exit_error(
+                    f"Lint failed with {len(errs)} error(s); nothing sent.",
+                    code=EXIT_LINT,
+                    as_json=as_json,
+                    error_type="lint_error",
+                    extra={"errors": errs, "warnings": warns},
+                )
+
+    backup_saved: Path | None = None
+    verified_crc_ok: bool | None = None
+    objects = []
 
     try:
         with HPPrimeG2() as calc:
             calc.connect()
-            calc.send_ppl(name, source, compress=compress)
+            if do_backup:
+                existing_objs = calc.list_objects()
+                existing = next(
+                    (o for o in existing_objs if o.file_type == file_type and o.name == name),
+                    None,
+                )
+                if existing is not None:
+                    backup_saved = backup.save_pre_overwrite_backup(existing, backup_dir)
+                    click.echo(
+                        f"Backed up existing {name!r} to {backup_saved}.",
+                        err=True,
+                        color=False,
+                    )
+
+            if file_type == TYPE_PROGRAM:
+                calc.send_ppl(name, source, compress=compress)
+            elif file_type == TYPE_APP:
+                if filepath.is_dir():
+                    app_obj = load_hpappdir_for_wire(filepath, name=name)
+                else:
+                    app_obj = parse_hpapp_body(name, filepath.read_bytes())
+                calc.send_app(app_obj, compress=True if compress is None else compress)
+            elif file_type == TYPE_MATRIX:
+                calc.send_matrix(name, filepath.read_bytes(), compress=compress)
+            elif file_type == TYPE_LIST:
+                calc.send_list(name, filepath.read_bytes(), compress=compress)
+            elif file_type == TYPE_NOTE:
+                note_bytes = filepath.read_bytes()
+                if filepath.suffix.lower() in (".txt", ".md"):
+                    note_bytes = _normalize_source(note_bytes.decode("utf-8-sig")).encode("utf-16le") + b"\x00\x00"
+                calc.send_object(TYPE_NOTE, name, note_bytes, compress=compress)
+            else:
+                calc.send_object(file_type, name, filepath.read_bytes(), compress=compress)
+
             if verify:
                 objects = calc.list_objects()
     except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
 
-    click.echo(f"Sent program {name!r} ({len(source)} chars) from {filepath}.")
     if verify:
-        matches = [o for o in objects if o.file_type == TYPE_PROGRAM and o.name == name]
+        matches = [o for o in objects if o.file_type == file_type and o.name == name]
         if not matches:
-            raise click.ClickException(f"Verification failed: {name!r} not returned by calculator.")
-        pulled = decode_ppl_source(matches[-1])
-        expected = _normalize_source(source)
-        if pulled != expected:
-            raise click.ClickException(
-                f"Verification failed: content mismatch for {name!r} "
-                f"(sent {len(expected)} chars, read back {len(pulled)} chars)."
+            _exit_error(
+                f"Verification failed: {name!r} not returned by calculator.",
+                code=EXIT_ERROR,
+                as_json=as_json,
+                error_type="verify_error",
             )
-        click.echo(f"Verified {name!r} on calculator (CRC={'OK' if matches[-1].crc_ok else 'FAIL'}).")
+        if file_type == TYPE_PROGRAM:
+            pulled = decode_ppl_source(matches[-1])
+            expected = _normalize_source(source)
+            if pulled != expected:
+                _exit_error(
+                    f"Verification failed: content mismatch for {name!r} "
+                    f"(sent {len(expected)} chars, read back {len(pulled)} chars).",
+                    code=EXIT_ERROR,
+                    as_json=as_json,
+                    error_type="verify_error",
+                )
+        elif not matches[-1].crc_ok:
+            _exit_error(
+                f"Verification failed: CRC mismatch for {name!r}.",
+                code=EXIT_ERROR,
+                as_json=as_json,
+                error_type="verify_error",
+            )
+        verified_crc_ok = matches[-1].crc_ok
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "name": name,
+                "file_type": file_type,
+                "source_path": str(filepath),
+                "verified": verify,
+                "crc_ok": verified_crc_ok,
+                "backup_path": str(backup_saved) if backup_saved else None,
+            }
+        )
+        return
+
+    if file_type == TYPE_PROGRAM:
+        click.echo(f"Sent program {name!r} ({len(source)} chars) from {filepath}.")
+    else:
+        click.echo(f"Sent object {name!r} (type 0x{file_type:02x}) from {filepath}.")
+    if verify:
+        click.echo(f"Verified {name!r} on calculator (CRC={'OK' if verified_crc_ok else 'FAIL'}).")
 
 
 @main.command()
 @click.argument("name")
-@click.option("-o", "--output", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None)
-def pull(name: str, out_path: Path | None) -> None:
-    """Pull a PPL program from the calculator to stdout or a file."""
+@click.option("-o", "--output", "out_path", type=click.Path(path_type=Path), default=None)
+@click.option("--type", "obj_type", default="program", show_default=True, help="Object type (program, app, matrix, list, note, any).")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def pull(name: str, out_path: Path | None, obj_type: str, as_json: bool) -> None:
+    """Pull a program or object from the calculator to stdout or a file/folder."""
+    target_type: int | None
+    if obj_type.strip().lower() == "any":
+        target_type = None
+    else:
+        try:
+            target_type = parse_file_type(obj_type)
+        except ValueError as exc:
+            _exit_error(str(exc), code=EXIT_LINT, as_json=as_json, error_type="usage_error")
+
     try:
         with HPPrimeG2() as calc:
             calc.connect()
             objects = calc.list_objects()
     except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
 
-    matches = [o for o in objects if o.file_type == TYPE_PROGRAM and o.name == name]
+    matches = [
+        o
+        for o in objects
+        if o.name == name and (target_type is None or o.file_type == target_type)
+    ]
     if not matches:
-        available = ", ".join(o.name for o in objects if o.file_type == TYPE_PROGRAM) or "(none)"
-        raise click.ClickException(f"Program {name!r} not found. Available: {available}")
+        pool = [o for o in objects if target_type is None or o.file_type == target_type]
+        available = ", ".join(o.name for o in pool) or "(none)"
+        _exit_error(
+            f"Object {name!r} not found. Available: {available}",
+            code=EXIT_ERROR,
+            as_json=as_json,
+            error_type="not_found",
+        )
 
-    source = decode_ppl_source(matches[-1])
+    obj = matches[-1]
+    payload: dict[str, Any] = {
+        "ok": True,
+        "name": obj.name,
+        "file_type": obj.file_type,
+        "type": obj.type_name,
+        "bytes": len(obj.body),
+        "crc_ok": obj.crc_ok,
+    }
+
+    if obj.file_type == TYPE_PROGRAM:
+        source = decode_ppl_source(obj)
+        payload["source"] = source
+        if out_path is not None:
+            out_path.write_text(source, encoding="utf-8")
+            payload["output_path"] = str(out_path)
+            if as_json:
+                _emit_json(payload)
+            else:
+                click.echo(f"Saved {name!r} ({len(source)} chars) to {out_path}.")
+        elif as_json:
+            _emit_json(payload)
+        else:
+            sys.stdout.write(source)
+            if source and not source.endswith("\n"):
+                sys.stdout.write("\n")
+        return
+
+    if obj.file_type == TYPE_APP:
+        app_obj = parse_hpapp_body(obj.name, obj.body)
+        payload["base_app"] = app_obj.base_app_name
+        payload["files"] = [f.name for f in app_obj.files]
+        dest_dir = out_path or Path(".")
+        written_dir = write_hpappdir_from_wire(app_obj, dest_dir)
+        payload["output_path"] = str(written_dir)
+        if as_json:
+            _emit_json(payload)
+        else:
+            click.echo(f"Saved app {obj.name!r} ({len(app_obj.files)} file(s)) to {written_dir}.")
+        return
+
+    if obj.file_type == TYPE_NOTE:
+        note_text = decode_note_text(obj)
+        payload["text"] = note_text
+        if out_path is not None:
+            out_path.write_text(note_text, encoding="utf-8", newline="\n")
+            payload["output_path"] = str(out_path)
+        if as_json:
+            _emit_json(payload)
+        elif out_path is not None:
+            click.echo(f"Saved note {obj.name!r} ({len(note_text)} chars) to {out_path}.")
+        else:
+            sys.stdout.write(note_text)
+            if note_text and not note_text.endswith("\n"):
+                sys.stdout.write("\n")
+        return
+
+    if obj.file_type == TYPE_MATRIX:
+        payload["matrix"] = numbers.read_hpmat(obj.body)
+
     if out_path is not None:
-        out_path.write_text(source, encoding="utf-8")
-        click.echo(f"Saved {name!r} ({len(source)} chars) to {out_path}.")
+        out_path.write_bytes(obj.body)
+        payload["output_path"] = str(out_path)
+
+    if as_json:
+        _emit_json(payload)
     else:
-        sys.stdout.write(source)
-        if source and not source.endswith("\n"):
-            sys.stdout.write("\n")
+        dest_note = f" -> {out_path}" if out_path else ""
+        click.echo(f"Pulled {obj.name!r} ({obj.type_name}, {len(obj.body)} bytes){dest_note}.")
 
 
 @main.command()
 @click.argument("names", nargs=-1, required=True)
+@click.option("--type", "obj_type", default="program", show_default=True, help="Object type to delete (default: program).")
 @click.option("--verify", is_flag=True, help="Read back object list via 0xF9 to confirm deletion.")
-def delete(names: tuple[str, ...], verify: bool) -> None:
-    """Delete one or more PPL programs from the calculator."""
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def delete(names: tuple[str, ...], obj_type: str, verify: bool, as_json: bool) -> None:
+    """Delete one or more PPL programs or objects from the calculator."""
+    try:
+        file_type = parse_file_type(obj_type)
+    except ValueError as exc:
+        _exit_error(str(exc), code=EXIT_LINT, as_json=as_json, error_type="usage_error")
+
     try:
         with HPPrimeG2() as calc:
             calc.connect()
             for name in names:
-                calc.delete_ppl(name)
-                click.echo(f"Deleted program {name!r}.")
+                calc.delete_object(name, file_type=file_type)
+                if not as_json:
+                    click.echo(f"Deleted program {name!r}.")
             if verify:
                 objects = calc.list_objects()
     except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
 
     if verify:
-        remaining = {o.name for o in objects if o.file_type == TYPE_PROGRAM}
+        remaining = {o.name for o in objects if o.file_type == file_type}
         still_present = [n for n in names if n in remaining]
         if still_present:
-            raise click.ClickException(
-                f"Verification failed: still present on calculator: {', '.join(still_present)}"
+            _exit_error(
+                f"Verification failed: still present on calculator: {', '.join(still_present)}",
+                code=EXIT_ERROR,
+                as_json=as_json,
+                error_type="verify_error",
             )
-        click.echo(f"Verified deletion of {', '.join(repr(n) for n in names)}.")
+        if not as_json:
+            click.echo(f"Verified deletion of {', '.join(repr(n) for n in names)}.")
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "deleted": list(names),
+                "file_type": file_type,
+                "verified": verify,
+            }
+        )
 
 
 # ------------------------------------------------------------------
-# USB remote control: screen, press, type
-# Adapted from JordiRigau/hp-prime-kit (MIT License, Copyright (c) 2026 Jordi Rigau)
+# USB remote control & deterministic LCD extraction: screen, press, type, eval
 # ------------------------------------------------------------------
 
 
@@ -206,51 +595,119 @@ def delete(names: tuple[str, ...], verify: bool) -> None:
     "--output",
     "out_path",
     type=click.Path(dir_okay=False, path_type=Path),
-    default=Path("screen.png"),
-    show_default=True,
-    help="Output PNG file path.",
+    default=None,
+    help="Output PNG file path (defaults to screen.png when capturing from USB).",
 )
-def screen(out_path: Path) -> None:
-    """Capture the connected HP Prime G2 screen as an RGB PNG."""
+@click.option("--text", "extract_text", is_flag=True, help="Deterministically extract LCD text, softkeys, and Syntax Error info.")
+@click.option(
+    "--from-file",
+    "from_file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default=None,
+    help="Inspect an existing PNG file offline without connecting over USB.",
+)
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def screen(
+    out_path: Path | None,
+    extract_text: bool,
+    from_file: Path | None,
+    as_json: bool,
+) -> None:
+    """Capture the connected HP Prime G2 screen (or extract text from an LCD PNG)."""
+    started = time.monotonic()
     try:
-        started = time.monotonic()
-        with HPPrimeG2() as calc:
-            calc.get_info()
-            width, height, png_bytes = calc.capture_screen_png()
-        out_path.write_bytes(png_bytes)
+        if from_file is not None:
+            raw_bytes = from_file.read_bytes()
+            width, height, rgb_rows = remote.read_rgb_png(raw_bytes)
+            png_bytes = raw_bytes
+            if out_path is not None:
+                out_path.write_bytes(remote.encode_rgb_png(width, height, rgb_rows))
+        else:
+            dest = out_path or Path("screen.png")
+            with HPPrimeG2() as calc:
+                calc.get_info()
+                width, height, png_bytes = calc.capture_screen_png()
+            dest.write_bytes(png_bytes)
+            out_path = dest
         took = time.monotonic() - started
+        text_res = (
+            screen_text.extract_screen_text(png_bytes) if extract_text else None
+        )
     except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
-    click.echo(f"{out_path}: {width}x{height}, {took:.1f} s")
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
+
+    if as_json:
+        payload: dict[str, Any] = {
+            "ok": True,
+            "width": width,
+            "height": height,
+            "elapsed_s": round(took, 3),
+            "output_path": str(out_path) if out_path is not None else None,
+            "source_path": str(from_file) if from_file is not None else None,
+        }
+        if text_res is not None:
+            payload["text"] = text_res.to_dict()
+        _emit_json(payload)
+        return
+
+    if out_path is not None:
+        click.echo(f"{out_path}: {width}x{height}, {took:.1f} s")
+    elif from_file is not None:
+        click.echo(f"{from_file}: {width}x{height}, {took:.1f} s")
+    if text_res is not None:
+        click.echo(text_res.raw_text)
 
 
 @main.command()
 @click.argument("keys", nargs=-1)
 @click.option("--list", "list_keys", is_flag=True, help="List all key names and codes (0..50).")
-def press(keys: tuple[str, ...], list_keys: bool) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def press(keys: tuple[str, ...], list_keys: bool, as_json: bool) -> None:
     """Press one or more keys on the connected HP Prime G2."""
     if list_keys:
+        if as_json:
+            _emit_json({"ok": True, "keys": dict(remote.KEYS)})
+            return
         for name, code in remote.KEYS.items():
             click.echo(f"{code:2d}  {name}")
         return
     if not keys:
-        raise click.UsageError("Provide one or more key names/codes, or pass --list.")
+        _exit_error(
+            "Provide one or more key names/codes, or pass --list.",
+            code=EXIT_LINT,
+            as_json=as_json,
+            error_type="usage_error",
+        )
     try:
-        [remote.key_code(k) for k in keys]
+        codes = [remote.key_code(k) for k in keys]
         started = time.monotonic()
         with HPPrimeG2() as calc:
             calc.get_info()
             calc.press_keys(keys)
         took = time.monotonic() - started
     except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "keys": list(keys),
+                "codes": codes,
+                "elapsed_s": round(took, 3),
+            }
+        )
+        return
     click.echo(f"Sent {len(keys)} key(s) in {took:.1f} s: {' '.join(keys)}")
 
 
 @main.command("type")
 @click.argument("text")
 @click.option("--enter", is_flag=True, help="Press Enter after typing TEXT.")
-def type_cmd(text: str, enter: bool) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def type_cmd(text: str, enter: bool, as_json: bool) -> None:
     """Type ASCII letters and digits on the connected HP Prime G2."""
     try:
         planned = remote.keys_for_text(text)
@@ -262,45 +719,126 @@ def type_cmd(text: str, enter: bool) -> None:
             sent = calc.type_text(text, press_enter=enter)
         took = time.monotonic() - started
     except Exception as exc:
-        raise click.ClickException(str(exc)) from exc
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "text": text,
+                "enter": enter,
+                "keys": sent,
+                "elapsed_s": round(took, 3),
+            }
+        )
+        return
     suffix = " and Enter" if enter else ""
     click.echo(f"Typed {text}{suffix}: {len(sent)} key(s) in {took:.1f} s")
 
 
+@main.command("eval")
+@click.argument("expr")
+@click.option("--mat", type=int, default=9, show_default=True, help="Scratch matrix register M0..M9.")
+@click.option("--timeout", "timeout_s", type=float, default=8.0, show_default=True, help="Execution timeout in seconds.")
+@click.option("--keep-temp", is_flag=True, help="Keep temporary HPQEVAL program and M<mat> register.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def eval_cmd(
+    expr: str,
+    mat: int,
+    timeout_s: float,
+    keep_temp: bool,
+    as_json: bool,
+) -> None:
+    """Execute a PPL expression or call on a connected HP Prime G2 and return the typed result."""
+    try:
+        with HPPrimeG2() as calc:
+            res = eval_usb.eval_on_device(
+                calc,
+                expr,
+                mat=mat,
+                timeout_s=timeout_s,
+                keep_temp=keep_temp,
+            )
+    except Exception as exc:
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
+
+    if as_json:
+        _emit_json(res.to_dict())
+    else:
+        click.echo(f"{res.expr} -> {res.raw_text} ({res.type_name})")
+    if not res.ok:
+        sys.exit(EXIT_ERROR)
+
+
 # ------------------------------------------------------------------
-# PC-side PPL interpreter & comparison
+# PC-side PPL interpreter & comparison (PPL + RGB565 screen diff)
 # ------------------------------------------------------------------
 
 
 @main.command()
 @click.argument("files", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--call", "calls", multiple=True, help="PPL expression/call to evaluate (repeatable).")
-def run(files: tuple[Path, ...], calls: tuple[str, ...]) -> None:
+@click.option("--bcd/--no-bcd", "use_bcd", default=True, show_default=True, help="Use 12-digit HP Prime BCD arithmetic parity.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def run(
+    files: tuple[Path, ...],
+    calls: tuple[str, ...],
+    use_bcd: bool,
+    as_json: bool,
+) -> None:
     """Load and run PPL (.ppl/.txt/.hpprgm) files on the PC interpreter."""
-    machine = interp.Machine()
+    machine = interp.Machine(bcd=use_bcd)
     for path in files:
         try:
             machine.load_file(path)
         except (interp.PPLError, interp.Unsupported, hpprgm.UnexpectedFormat) as exc:
-            raise click.ClickException(f"{path.name}: {exc}") from exc
-        click.echo(f"loaded {path.name}")
-    click.echo(f"  {len(machine.funcs)} function(s), {len(machine.globals_)} global(s)")
+            code, etype = _classify_exc(exc)
+            _exit_error(f"{path.name}: {exc}", code=code, as_json=as_json, error_type=etype)
+        if not as_json:
+            click.echo(f"loaded {path.name}")
+    if not as_json:
+        click.echo(f"  {len(machine.funcs)} function(s), {len(machine.globals_)} global(s)")
+
+    results: list[dict[str, Any]] = []
     for expr in calls:
         try:
             res = interp.evaluate_expression(machine, expr)
         except (interp.PPLError, interp.Unsupported) as exc:
-            raise click.ClickException(f"{expr} -> ERROR: {exc}") from exc
-        click.echo(f"{expr} -> {interp.format_value(res)}")
+            code, etype = _classify_exc(exc)
+            _exit_error(f"{expr} -> ERROR: {exc}", code=code, as_json=as_json, error_type=etype)
+        formatted = interp.format_value(res)
+        if as_json:
+            results.append({"expr": expr, "value": _json_safe(res), "formatted": formatted})
+        else:
+            click.echo(f"{expr} -> {formatted}")
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "bcd": use_bcd,
+                "files": [str(p) for p in files],
+                "functions": sorted(machine.funcs),
+                "globals": sorted(machine.globals_),
+                "results": results,
+            }
+        )
 
 
 @main.command("compare")
-@click.argument("files", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path))
-@click.option("--call", "calls", multiple=True, required=True, help="PPL expression/call to compare (repeatable).")
+@click.argument("files", nargs=-1, required=False, type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--call", "calls", multiple=True, required=False, help="PPL expression/call to compare (repeatable).")
 @click.option("--generate-harness", is_flag=True, help="Write an HPKCMP comparison program (.ppl or .hpprgm).")
 @click.option("-o", "--output", "out_path", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Output file for --generate-harness.")
 @click.option("--mat-file", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Compare PC answers against an exported M<mat>.hpmat file.")
 @click.option("--mat", type=int, default=9, show_default=True, help="Matrix register index 0..9 used by HPKCMP.")
 @click.option("--tol", type=float, default=1e-9, show_default=True, help="Relative tolerance for numeric agreement.")
+@click.option("--ref-screen", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Reference 320x240 PNG for RGB565 screen diffing.")
+@click.option("--screen", "screen_path", type=click.Path(exists=True, dir_okay=False, path_type=Path), default=None, help="Actual screen PNG (omit to capture live from connected G2).")
+@click.option("--diff-out", type=click.Path(dir_okay=False, path_type=Path), default=None, help="Optional magenta diff-highlight PNG output path.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
 def compare_cmd(
     files: tuple[Path, ...],
     calls: tuple[str, ...],
@@ -309,25 +847,80 @@ def compare_cmd(
     mat_file: Path | None,
     mat: int,
     tol: float,
+    ref_screen: Path | None,
+    screen_path: Path | None,
+    diff_out: Path | None,
+    as_json: bool,
 ) -> None:
-    """Generate a calculator test harness or compare PC answers with an .hpmat file."""
-    if not generate_harness and mat_file is None:
-        raise click.ClickException(
-            "Specify --generate-harness -o FILE (to build HPKCMP) and/or --mat-file M9.hpmat (to compare results)."
+    """Compare PC interpreter vs .hpmat results, or diff 320x240 screens in RGB565."""
+    if ref_screen is not None:
+        try:
+            if screen_path is not None:
+                actual_img: Path | tuple[int, int, list[bytes]] = screen_path
+            else:
+                with HPPrimeG2() as calc:
+                    calc.get_info()
+                    actual_img = calc.capture_screen_rgb()
+            diff = compare.diff_screens_rgb565(
+                ref_screen,
+                actual_img,
+                make_diff_png=diff_out is not None,
+            )
+            if diff_out is not None and diff.diff_png is not None:
+                diff_out.write_bytes(diff.diff_png)
+        except Exception as exc:
+            code, etype = _classify_exc(exc)
+            _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
+
+        if as_json:
+            payload = diff.to_dict()
+            payload["ok"] = diff.equal
+            payload["diff_out"] = str(diff_out) if (diff_out and diff.diff_png) else None
+            _emit_json(payload)
+        else:
+            status = "MATCH" if diff.equal else "DIFFER"
+            click.echo(
+                f"Screen compare ({diff.width}x{diff.height} RGB565): {status} "
+                f"({diff.diff_pixels}/{diff.total_pixels} px, {diff.diff_percent:.2f}%)"
+            )
+            if diff.first_diff is not None:
+                click.echo(f"  first_diff={diff.first_diff}, bbox={diff.bbox}, max_channel_diff={diff.max_channel_diff}")
+            if diff_out is not None and diff.diff_png is not None:
+                click.echo(f"  diff image -> {diff_out}")
+        if not diff.equal:
+            sys.exit(EXIT_ERROR)
+        return
+
+    if not files or not calls:
+        _exit_error(
+            "Provide PPL FILES and --call expressions, or specify --ref-screen for RGB565 screen diffing.",
+            code=EXIT_LINT,
+            as_json=as_json,
+            error_type="usage_error",
         )
 
+    if not generate_harness and mat_file is None:
+        _exit_error(
+            "Specify --generate-harness -o FILE (to build HPKCMP) and/or --mat-file M9.hpmat (to compare results).",
+            code=EXIT_LINT,
+            as_json=as_json,
+            error_type="usage_error",
+        )
+
+    harness_dest: Path | None = None
     if generate_harness:
         try:
             source = compare.program_source(files, calls, mat=mat)
         except (compare.CompareError, hpprgm.UnexpectedFormat, OSError) as exc:
-            raise click.ClickException(str(exc)) from exc
-        dest = out_path or Path(f"{compare.NAME}.ppl")
-        if dest.suffix.lower() == ".hpprgm":
+            _exit_error(str(exc), code=EXIT_ERROR, as_json=as_json)
+        harness_dest = out_path or Path(f"{compare.NAME}.ppl")
+        if harness_dest.suffix.lower() == ".hpprgm":
             tpl = hpprgm.default_template_bytes()
-            dest.write_bytes(hpprgm.write(tpl, hpprgm.normalize_source(source)))
+            harness_dest.write_bytes(hpprgm.write(tpl, hpprgm.normalize_source(source)))
         else:
-            dest.write_text(source, encoding="utf-8")
-        click.echo(f"Wrote comparison harness {dest} ({len(calls)} call(s), M{mat}).")
+            harness_dest.write_text(source, encoding="utf-8")
+        if not as_json:
+            click.echo(f"Wrote comparison harness {harness_dest} ({len(calls)} call(s), M{mat}).")
 
     if mat_file is not None:
         try:
@@ -336,10 +929,39 @@ def compare_cmd(
             rows = compare.verdicts(pc_results, calc_results, tol=tol)
             report_text, bad = compare.format_report(rows)
         except (compare.CompareError, numbers.UnexpectedFormat, OSError) as exc:
-            raise click.ClickException(str(exc)) from exc
-        click.echo(report_text)
+            _exit_error(str(exc), code=EXIT_ERROR, as_json=as_json)
+
+        if as_json:
+            _emit_json(
+                {
+                    "ok": bad == 0,
+                    "mismatches": bad,
+                    "tol": tol,
+                    "harness_path": str(harness_dest) if harness_dest else None,
+                    "rows": [
+                        {
+                            "call": expr,
+                            "pc": _json_safe(pc_val),
+                            "calculator": _json_safe(calc_val),
+                            "verdict": verdict,
+                        }
+                        for expr, pc_val, calc_val, verdict in rows
+                    ],
+                }
+            )
+        else:
+            click.echo(report_text)
         if bad:
-            sys.exit(1)
+            sys.exit(EXIT_ERROR)
+    elif as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "harness_path": str(harness_dest) if harness_dest else None,
+                "calls": list(calls),
+                "mat": mat,
+            }
+        )
 
 
 # ------------------------------------------------------------------
@@ -397,7 +1019,7 @@ def prgm_write(
         if hpprgm.read(out)[0] != source:
             raise click.ClickException("Round-trip verification failed after writing .hpprgm.")
         out_path.write_bytes(out)
-    except hpprgm.UnexpectedFormat as exc:
+    except (hpprgm.UnexpectedFormat, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(f"{source_path} -> {out_path} ({len(out)} bytes)")
 
@@ -583,40 +1205,188 @@ def matrix_nums(filepath: Path) -> None:
 
 
 # ------------------------------------------------------------------
-# Linting & diagnostics: lint, doctor
+# Linting, diagnostics, backups & MCP server
 # ------------------------------------------------------------------
 
 
 @main.command("lint")
 @click.argument("files", nargs=-1, required=True, type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--quiet", is_flag=True, help="Show errors only (suppress warnings).")
-def lint_cmd(files: tuple[Path, ...], quiet: bool) -> None:
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def lint_cmd(files: tuple[Path, ...], quiet: bool, as_json: bool) -> None:
     """Run static HP Prime G2 PPL/CAS lint checks on .ppl, .txt, or .hpprgm files."""
     total_errors = 0
     total_warnings = 0
+    file_reports: list[dict[str, Any]] = []
+
     for path in files:
         try:
             source = _read_source_file(path)
-        except UnicodeDecodeError as exc:
-            raise click.ClickException(f"Could not decode {path}: {exc}") from exc
+        except (UnicodeDecodeError, ValueError) as exc:
+            _exit_error(
+                f"Could not decode {path}: {exc}",
+                code=EXIT_ERROR,
+                as_json=as_json,
+                error_type="decode_error",
+            )
         errs, warns = lint.validate_ppl(source)
         total_errors += len(errs)
         total_warnings += len(warns)
-        for e in errs:
-            click.echo(f"{path}: ERROR: {e}")
-        if not quiet:
-            for w in warns:
-                click.echo(f"{path}: WARN: {w}")
-    click.echo(f"Checked {len(files)} file(s): {total_errors} error(s), {total_warnings} warning(s).")
+        if as_json:
+            file_reports.append(
+                {
+                    "file": str(path),
+                    "errors": errs,
+                    "warnings": [] if quiet else warns,
+                    "error_count": len(errs),
+                    "warning_count": len(warns),
+                }
+            )
+        else:
+            for e in errs:
+                click.echo(f"{path}: ERROR: {e}")
+            if not quiet:
+                for w in warns:
+                    click.echo(f"{path}: WARN: {w}")
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": total_errors == 0,
+                "files": file_reports,
+                "total_errors": total_errors,
+                "total_warnings": total_warnings,
+            }
+        )
+    else:
+        click.echo(f"Checked {len(files)} file(s): {total_errors} error(s), {total_warnings} warning(s).")
     if total_errors:
-        sys.exit(1)
+        sys.exit(EXIT_LINT)
 
 
 @main.command("doctor")
-def doctor_cmd() -> None:
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def doctor_cmd(as_json: bool) -> None:
     """Check Python environment, templates, hidapi, and HP Prime G2 USB readiness."""
+    if as_json:
+        report = doctor.run_checks_structured(check_usb=True)
+        has_failure = bool(report["has_failure"])
+        _emit_json(
+            {
+                "ok": not has_failure,
+                "usb_mode": report["usb_mode"],
+                "checks": report["checks"],
+            }
+        )
+        if has_failure:
+            sys.exit(EXIT_ERROR)
+        return
+
     results = doctor.run_checks(check_usb=True)
     text, has_failure = doctor.format_report(results)
     click.echo(text)
     if has_failure:
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
+
+
+@main.command("backup")
+@click.option("-o", "--output", "out_path", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Destination .zip backup archive.")
+@click.option("--include-settings", is_flag=True, help="Include 0x00 Settings objects in the archive.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def backup_cmd(out_path: Path, include_settings: bool, as_json: bool) -> None:
+    """Create a full backup ZIP archive of objects on the connected HP Prime G2."""
+    try:
+        with HPPrimeG2() as calc:
+            dev_info = calc.connect()
+            objects = calc.list_objects()
+        manifest = backup.write_backup_archive(
+            objects,
+            out_path,
+            device_info=dev_info,
+            include_settings=include_settings,
+        )
+    except Exception as exc:
+        code, etype = _classify_exc(exc)
+        _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
+
+    if as_json:
+        _emit_json({"ok": True, "archive": str(out_path), **manifest})
+        return
+    click.echo(
+        f"Saved {manifest['object_count']} object(s) ({manifest['total_bytes']} bytes) -> {out_path}"
+    )
+
+
+@main.command("restore")
+@click.argument("archive", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--type", "type_filter", default=None, help="Restore only objects matching this type.")
+@click.option("--name", "name_filter", default=None, help="Restore only the object with this exact name.")
+@click.option("--include-settings", is_flag=True, help="Also restore 0x00 Settings objects if present.")
+@click.option("--dry-run", is_flag=True, help="Validate archive and list objects without touching USB.")
+@click.option("--json", "as_json", is_flag=True, help="Emit structured JSON to stdout.")
+def restore_cmd(
+    archive: Path,
+    type_filter: str | None,
+    name_filter: str | None,
+    include_settings: bool,
+    dry_run: bool,
+    as_json: bool,
+) -> None:
+    """Restore objects from a backup ZIP archive to a connected HP Prime G2."""
+    target_type: int | None = None
+    if type_filter is not None:
+        try:
+            target_type = parse_file_type(type_filter)
+        except ValueError as exc:
+            _exit_error(str(exc), code=EXIT_LINT, as_json=as_json, error_type="usage_error")
+
+    try:
+        _manifest, objects = backup.read_backup_archive(archive)
+    except Exception as exc:
+        _exit_error(str(exc), code=EXIT_ERROR, as_json=as_json, error_type="archive_error")
+
+    selected = [
+        o
+        for o in objects
+        if (include_settings or o.file_type != 0x00)
+        and (target_type is None or o.file_type == target_type)
+        and (name_filter is None or o.name == name_filter)
+    ]
+
+    if not dry_run:
+        try:
+            with HPPrimeG2() as calc:
+                calc.connect()
+                for obj in selected:
+                    calc.send_object(
+                        obj.file_type,
+                        obj.name,
+                        obj.body,
+                        compress=obj.compressed,
+                    )
+        except Exception as exc:
+            code, etype = _classify_exc(exc)
+            _exit_error(str(exc), code=code, as_json=as_json, error_type=etype)
+
+    if as_json:
+        _emit_json(
+            {
+                "ok": True,
+                "archive": str(archive),
+                "dry_run": dry_run,
+                "count": len(selected),
+                "objects": [
+                    {"name": o.name, "file_type": o.file_type, "type": o.type_name}
+                    for o in selected
+                ],
+            }
+        )
+        return
+    verb = "Would restore" if dry_run else "Restored"
+    click.echo(f"{verb} {len(selected)} object(s) from {archive}.")
+
+
+@main.command("mcp")
+def mcp_cmd() -> None:
+    """Run the stdio JSON-RPC MCP server exposing hpprime tools."""
+    raise SystemExit(mcp_server.MCPServer().serve())

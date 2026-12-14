@@ -39,22 +39,36 @@ def _check_templates() -> CheckResult:
         return CheckResult("Templates", "FAIL", str(exc))
 
 
-def _check_usb(check_usb: bool) -> list[CheckResult]:
+def _check_usb(check_usb: bool) -> tuple[list[CheckResult], str]:
     results: list[CheckResult] = []
     try:
         import hid  # noqa: PLC0415
     except ImportError as exc:
         results.append(CheckResult("hidapi", "FAIL", f"Cannot import hid: {exc}"))
-        return results
+        return results, "error"
 
     results.append(CheckResult("hidapi", "OK", "hid module loaded"))
     if not check_usb:
-        return results
+        return results, "skipped"
 
     from hpprime.protocol import HPPrimeG2, _hid_open_hint  # noqa: PLC0415
 
     devices = hid.enumerate(HPPrimeG2.VID, HPPrimeG2.PID)
     if not devices:
+        update_devices = hid.enumerate(HPPrimeG2.VID, HPPrimeG2.PID_UPDATE)
+        if update_devices:
+            results.append(
+                CheckResult(
+                    "HP Prime G2 USB",
+                    "WARN",
+                    f"Connected in firmware-update/recovery mode (VID=0x{HPPrimeG2.VID:04X}, "
+                    f"PID=0x{HPPrimeG2.PID_UPDATE:04X}); normal OS mode "
+                    f"(PID=0x{HPPrimeG2.PID:04X}) required. Reboot calculator or complete update "
+                    "in HP Connectivity Kit.",
+                )
+            )
+            return results, "update"
+
         results.append(
             CheckResult(
                 "HP Prime G2 USB",
@@ -63,7 +77,7 @@ def _check_usb(check_usb: bool) -> list[CheckResult]:
                 "plug in USB cable and wake calculator",
             )
         )
-        return results
+        return results, "none"
 
     try:
         with HPPrimeG2() as calc:
@@ -76,6 +90,7 @@ def _check_usb(check_usb: bool) -> list[CheckResult]:
                 f"proto v{info.protocol_version})",
             )
         )
+        return results, "os"
     except Exception as exc:
         results.append(
             CheckResult(
@@ -84,7 +99,7 @@ def _check_usb(check_usb: bool) -> list[CheckResult]:
                 f"Device found but could not probe ({exc}). {_hid_open_hint()}",
             )
         )
-    return results
+        return results, "locked"
 
 
 def _check_windows_emulator() -> CheckResult | None:
@@ -133,21 +148,41 @@ def _check_windows_emulator() -> CheckResult | None:
     )
 
 
-def run_checks(*, check_usb: bool = True) -> list[CheckResult]:
-    """Run all environment and USB diagnostics."""
+def _run_checks_with_usb_mode(*, check_usb: bool = True) -> tuple[list[CheckResult], str]:
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     py_status = "OK" if sys.version_info >= (3, 10) else "FAIL"
     results: list[CheckResult] = [
         CheckResult("Python", py_status, f"{py_ver} (hpprime {__version__})"),
         _check_templates(),
     ]
-    results.extend(_check_usb(check_usb=check_usb))
+    usb_results, usb_mode = _check_usb(check_usb=check_usb)
+    results.extend(usb_results)
     emu = _check_windows_emulator()
     if emu is not None:
         results.append(emu)
     # Touch appdir so packaging sanity is verified too
     _ = appdir.DESCRIPTORS
+    return results, usb_mode
+
+
+def run_checks(*, check_usb: bool = True) -> list[CheckResult]:
+    """Run all environment and USB diagnostics."""
+    results, _ = _run_checks_with_usb_mode(check_usb=check_usb)
     return results
+
+
+def run_checks_structured(*, check_usb: bool = True) -> dict[str, object]:
+    """Return structured diagnostic results including ``usb_mode`` for JSON output."""
+    results, usb_mode = _run_checks_with_usb_mode(check_usb=check_usb)
+    has_failure = any(r.status == "FAIL" for r in results)
+    return {
+        "checks": [
+            {"name": r.name, "status": r.status, "detail": r.detail}
+            for r in results
+        ],
+        "has_failure": has_failure,
+        "usb_mode": usb_mode,
+    }
 
 
 def format_report(results: list[CheckResult]) -> tuple[str, bool]:
