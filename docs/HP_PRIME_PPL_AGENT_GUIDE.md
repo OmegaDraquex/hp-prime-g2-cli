@@ -303,10 +303,11 @@ END;
 ### The `GETKEY` Command
 * `GETKEY` is written **without parentheses** (it is a system reserved token).
 * Returns `-1` if no key is currently pressed.
-* Returns an integer keycode when pressed:
-  * `4`: `[ON]` key
-  * `30` or `4`: `[Esc]` key
-  * `51`: `[Enter]` key
+* Returns an integer keycode when pressed (matching `hpprime/remote.py` `KEYS`):
+  * `4`: `[Esc]` key
+  * `30`: `[Enter]` key
+  * `46`: `[ON]` key
+  * `42`, `43`, `44`, `37`: digit keys `1`, `2`, `3`, `4`
 
 ### Input Buffer Flushing (`FlushInput`)
 Touchscreens generate streams of events. When transitioning between game states or dialog screens, you **must flush the input buffer** to prevent the user's previous tap from registering on the new screen:
@@ -464,8 +465,8 @@ BEGIN
     ty := inp(2);
     tkey := inp(3);
     
-    // ESC (key 4 / 30) exits program
-    IF tkey == 4 OR tkey == 30 THEN
+    // ESC (key 4) or ON (key 46) exits program
+    IF (tkey == 4) OR (tkey == 46) THEN
       running := 0;
     END;
     

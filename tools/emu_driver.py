@@ -50,13 +50,16 @@ BTN_SHIFT = (60, 1360)
 BTN_PROG_1 = (175, 1360)
 EDITOR_BODY = (350, 260)
 CATALOG_ROW_2 = (200, 240)
+CATALOG_ROW_STEP_Y = 36
 MENU_EDIT_POS = (270, 15)
 LCD_CROP_TOP = 115
 LCD_CROP_BOTTOM = 680
 
-# Captured PNG image pixels (title+menu offset x=11, y=45).
+# Captured PNG image pixels (title+menu offset x=11, y=45) and 2x-scaled 640x480 LCD geometry.
 SHIFT_INDICATOR_PX = (23, 187)
 ROW_2_HIGHLIGHT_PX = (300, 285)
+LCD_WIN_RECT = (17, 185, 657, 665)
+LCD_CLI_ORIGIN = (6, 140)
 
 CF_UNICODETEXT = 13
 GMEM_MOVEABLE_ZERO = 0x0042
@@ -108,6 +111,37 @@ def resolve_calc_dir(calc_dir: Path | None = None) -> Path:
     if env_root:
         return Path(env_root)
     return DEFAULT_CALC_DIR
+
+
+def lcd_to_client(lx: int, ly: int) -> tuple[int, int]:
+    """Map 320x240 LCD coordinates to 2x-scaled HPPrime.exe client coordinates."""
+    return (LCD_CLI_ORIGIN[0] + lx * 2, LCD_CLI_ORIGIN[1] + ly * 2)
+
+
+def crop_lcd(image):
+    """Crop the 2x-scaled 640x480 calculator LCD region from a captured window image."""
+    w, h = image.size
+    x0, y0, x1, y1 = LCD_WIN_RECT
+    return image.crop((min(x0, w), min(y0, h), min(x1, w), min(y1, h)))
+
+
+def list_emulator_programs(calc_dir: Path) -> list[str]:
+    """Return ``*.hpprgm`` program stems in ``calc_dir`` ordered by mtime then name."""
+    root = Path(calc_dir)
+    if not root.is_dir():
+        return []
+    items = [p for p in root.iterdir() if p.is_file() and p.suffix.lower() == ".hpprgm"]
+    items.sort(key=lambda p: (p.stat().st_mtime, p.stem.lower()))
+    return [p.stem for p in items]
+
+
+def purge_emulator_program(name: str, calc_dir: Path) -> bool:
+    """Delete ``<name>.hpprgm`` from ``calc_dir`` before HPPrime.exe launch. Returns True if removed."""
+    hpprgm = Path(calc_dir) / f"{name}.hpprgm"
+    if hpprgm.is_file():
+        hpprgm.unlink()
+        return True
+    return False
 
 
 def is_emulator_running() -> bool:
@@ -200,7 +234,7 @@ def is_row_highlighted_pixel(rgb: Sequence[int]) -> bool:
 
 
 def has_error_icon(image) -> bool:
-    """Return True if a modal dialog's red X error circle is visible in the center LCD."""
+    """Return True if a modal dialog's red X error circle is visible over a light dialog."""
     px = image.load()
     w, h = image.size
     red_hits = 0
@@ -210,13 +244,56 @@ def has_error_icon(image) -> bool:
             if c[0] > 160 and c[1] < 55 and c[2] < 55:
                 red_hits += 1
                 if red_hits >= 15:
+                    break
+        if red_hits >= 15:
+            break
+    if red_hits < 15:
+        return False
+    light_hits = 0
+    for y in range(min(250, h), min(420, h), 6):
+        for x in range(min(240, w), min(460, w), 6):
+            c = px[x, y]
+            if c[0] > 200 and c[1] > 200 and c[2] > 200:
+                light_hits += 1
+                if light_hits >= 25:
                     return True
     return False
 
 
-def find_program_row_y(image, prog_name: str) -> int | None:
-    """Estimate client Y for row 2 (`CATALOG_ROW_2[1]`) when program exists; fallback row 2."""
-    # Row 1 is the active App (~175..215), Row 2 is first user program (~225..260).
+def is_new_program_dialog(image) -> bool:
+    """Return True when the light blue-gray New Program modal is still blocking editor entry."""
+    w, h = image.size
+    if w <= 500 or h <= 420:
+        return False
+    p1 = image.getpixel((100, 420))
+    p2 = image.getpixel((500, 420))
+    return (p1[2] > p1[0] and p1[0] < 248) and (p2[2] > p2[0] and p2[0] < 248)
+
+
+def find_program_row_y(
+    image,
+    prog_name: str,
+    calc_dir: Path | None = None,
+) -> int | None:
+    """Resolve client Y for ``prog_name`` in Program Catalog via OCR then ``calc_dir`` order."""
+    target = prog_name.strip().lower()
+    if image is not None and target:
+        try:
+            ocr = extract_emu_lcd_text(image)
+            rows = ocr.get("history") or []
+            for idx, line in enumerate(rows):
+                if idx == 0:
+                    continue
+                first_tok = str(line).strip().split(" ", 1)[0].lower()
+                if first_tok == target:
+                    return CATALOG_ROW_2[1] + (idx - 1) * CATALOG_ROW_STEP_Y
+        except Exception:
+            pass
+    if calc_dir is not None:
+        progs = [p.lower() for p in list_emulator_programs(calc_dir)]
+        if target in progs:
+            return CATALOG_ROW_2[1] + progs.index(target) * CATALOG_ROW_STEP_Y
+        return None
     return CATALOG_ROW_2[1]
 
 
@@ -611,6 +688,10 @@ class HPPrimeEmulator:
             time.sleep(0.5)
             self.click(*BTN_CHECK_RUN_OK)
             time.sleep(1.2)
+            if is_new_program_dialog(self.capture()):
+                raise RuntimeError(
+                    f"New Program dialog remained open for {name!r}; ensure {name}.hpprgm was purged before launch."
+                )
             # Clear auto-generated stub via Shift+Clear -> OK
             self.press_shift_verified()
             self.click(*BTN_ESC_CLEAR)
@@ -619,8 +700,15 @@ class HPPrimeEmulator:
             time.sleep(0.6)
         else:
             img_cat = self.capture()
-            if not is_row_highlighted_pixel(img_cat.getpixel(ROW_2_HIGHLIGHT_PX)):
-                self.click(*CATALOG_ROW_2)
+            row_y = find_program_row_y(img_cat, name, calc_dir=self.calc_dir)
+            if row_y is None:
+                raise RuntimeError(
+                    f"Program {name!r} not found in {self.calc_dir}; use --fresh to create it."
+                )
+            if row_y != CATALOG_ROW_2[1] or not is_row_highlighted_pixel(
+                img_cat.getpixel(ROW_2_HIGHLIGHT_PX)
+            ):
+                self.click(CATALOG_ROW_2[0], row_y)
                 time.sleep(0.35)
             self.click(*BTN_EDIT_OR_CMDS)
             time.sleep(1.2)
@@ -766,8 +854,12 @@ class HPPrimeEmulator:
         """Open Program Catalog, Run highlighted program, navigate CHOOSE rows, capture Terminal."""
         self.open_program_catalog()
         cat_img = self.capture()
-        if not is_row_highlighted_pixel(cat_img.getpixel(ROW_2_HIGHLIGHT_PX)):
-            row_y = find_program_row_y(cat_img, name) or CATALOG_ROW_2[1]
+        row_y = find_program_row_y(cat_img, name, calc_dir=self.calc_dir)
+        if row_y is None:
+            raise RuntimeError(f"Program {name!r} not found in {self.calc_dir}.")
+        if row_y != CATALOG_ROW_2[1] or not is_row_highlighted_pixel(
+            cat_img.getpixel(ROW_2_HIGHLIGHT_PX)
+        ):
             self.click(CATALOG_ROW_2[0], row_y)
             time.sleep(0.35)
 
@@ -896,6 +988,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"PULLED MATRIX: {dest}")
         return 0
+
+    if args.cmd == "load" and not args.no_fresh:
+        purge_emulator_program(args.name or args.file.stem, effective_calc_dir)
 
     with HPPrimeEmulator(exe_path=args.exe, calc_dir=effective_calc_dir) as emu:
         if args.cmd == "load":

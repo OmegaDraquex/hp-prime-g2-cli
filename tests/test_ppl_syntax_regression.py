@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,13 +17,19 @@ from hpprime.lint import validate_ppl
 from tools.emu_driver import (
     build_arg_parser,
     compact_ppl_lines,
+    crop_lcd,
     extract_emu_lcd_text,
+    find_program_row_y,
     format_numeric_input,
     has_error_icon,
     install_to_emulator,
+    is_new_program_dialog,
     is_row_highlighted_pixel,
     is_shift_active_pixel,
+    lcd_to_client,
+    list_emulator_programs,
     pull_matrix_from_emulator,
+    purge_emulator_program,
     resolve_eval_out_path,
 )
 
@@ -372,6 +379,45 @@ END;
             bad.write_text("nope", encoding="utf-8")
             with self.assertRaises(ValueError):
                 install_to_emulator(bad, calc_dir, check_running=False)
+
+    def test_emu_driver_purge_catalog_lookup_and_lcd_geometry(self) -> None:
+        self.assertEqual(lcd_to_client(0, 0), (6, 140))
+        self.assertEqual(lcd_to_client(160, 120), (326, 380))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            calc_dir = Path(tmp) / "Prime"
+            calc_dir.mkdir()
+            first = calc_dir / "FLUSHALL.hpprgm"
+            second = calc_dir / "BLACKJACK.hpprgm"
+            first.write_bytes(b"first")
+            second.write_bytes(b"second")
+            os.utime(first, (1_700_000_000, 1_700_000_000))
+            os.utime(second, (1_700_000_100, 1_700_000_100))
+
+            self.assertEqual(list_emulator_programs(calc_dir), ["FLUSHALL", "BLACKJACK"])
+            self.assertEqual(find_program_row_y(None, "FLUSHALL", calc_dir=calc_dir), 240)
+            self.assertEqual(find_program_row_y(None, "BLACKJACK", calc_dir=calc_dir), 276)
+            self.assertIsNone(find_program_row_y(None, "MISSING", calc_dir=calc_dir))
+
+            self.assertTrue(purge_emulator_program("BLACKJACK", calc_dir))
+            self.assertFalse(second.exists())
+            self.assertFalse(purge_emulator_program("BLACKJACK", calc_dir))
+
+        if Image is not None:
+            full = Image.new("RGBA", (676, 1556), (16, 78, 44, 255))
+            self.assertEqual(crop_lcd(full).size, (640, 480))
+
+            # Red game banner/cards on dark green felt must not trigger has_error_icon
+            for y in range(380, 420):
+                for x in range(120, 300):
+                    full.putpixel((x, y), (168, 34, 38, 255))
+            self.assertFalse(has_error_icon(full))
+
+            # Light blue-gray New Program modal vs white Program Editor
+            dlg = Image.new("RGBA", (676, 1556), (236, 242, 248, 255))
+            self.assertTrue(is_new_program_dialog(dlg))
+            ed = Image.new("RGBA", (676, 1556), (255, 255, 255, 255))
+            self.assertFalse(is_new_program_dialog(ed))
 
 
 if __name__ == "__main__":

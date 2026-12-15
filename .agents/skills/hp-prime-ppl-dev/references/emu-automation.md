@@ -5,7 +5,8 @@ Applies to Windows-only automation via `tools/emu_driver.py` against `HPPrime.ex
 ## 1. Environment & Fast Clipboard Loading
 - **Python environment:** Always invoke `.\.venv\Scripts\python.exe` (provides `hidapi` and `pillow`; system Python lacks them).
 - **Clipboard paste (~1s vs ~240s):** `tools\emu_driver.py load` defaults to Qt `Edit -> Paste` (`CF_UNICODETEXT` via 64-bit-safe `ctypes.c_void_p` clipboard save/restore) and automatically falls back to `WM_CHAR` streaming (pass `--no-paste` to force streaming).
-- **Mailbox installs:** `tools\emu_driver.py install <file-or-.hpappdir>` and `pull-mat M9 -o M9.hpmat` interact directly with the calculator mailbox directory (`HPPRIME_EMU_ROOT` or `~/Documents/HP Prime/Calculators/Prime`).
+- **Pre-launch purge (`--fresh` vs `--no-fresh`):** `load --fresh` (default) deletes `<NAME>.hpprgm` from `calc_dir` *before* launching `HPPrime.exe` so `New Program` never collides with an existing in-memory entry; `--no-fresh` locates `<NAME>` in `Program Catalog` by OCR / `calc_dir` order and errors if absent rather than touching Row 2.
+- **Mailbox installs & compiled bytecode:** `tools\emu_driver.py install <file-or-.hpappdir>` and `pull-mat M9 -o M9.hpmat` interact directly with the calculator mailbox directory (`HPPRIME_EMU_ROOT` or `~/Documents/HP Prime/Calculators/Prime`). `.hpprgm` files written by `hpprime prgm write` contain source only (`HEADER_END = 0x98`, no compiled block); run `Check` (or `load --fresh`) once in `HPPrime.exe` before invoking `MYPROG` from Home, otherwise Home evaluates `M*Y*P*R*O*G -> 0`.
 
 ## 2. Pixel Coordinates & UI Waking Rules
 | Target / Indicator | Client / Capture Coordinates | Notes |
@@ -18,6 +19,8 @@ Applies to Windows-only automation via `tools/emu_driver.py` against `HPPrime.ex
 | `Shift` indicator pixel | `(23, 187)` (captured PNG) | Check cyan `↑S` before pressing `1` or `Clear` |
 | Catalog row 2 highlight | `(300, 285)` (captured PNG) | Check before clicking row 2 (`(200, 240)`) |
 | `Edit` menu | `(270, 15)` | Opens Qt `Edit -> Paste` popup |
+| LCD capture crop (`640x480`) | `(17, 185, 657, 665)` (captured PNG) | Exact 2x `320x240` LCD bounds via `crop_lcd(img)` |
+| LCD touch mapping | `client = (6 + 2*lx, 140 + 2*ly)` | Maps `320x240` LCD `(lx, ly)` to client coords via `lcd_to_client(lx, ly)` |
 
 - **Never wake by clicking `F1 (60, 597)`:** If `Program Catalog` was restored on launch, `F1` clicks `Edit`. Wake cleanly via `reset_home()` (`Esc` + `Home (60, 797)` + `Clear`), then verify cyan `↑S` at `(23, 187)` before pressing `1 (Program)` or `Clear`.
 - **Never re-click an already-highlighted row** in `Program Catalog` (check `(300, 285)` first; double-clicking opens the Editor instead of running).
