@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hpprime"
+name = "hp-prime-g2-cli"
 version = "0.1.0"
 description = "Cross-platform HP Prime G2 USB HID Protocol V3 CLI, 12-digit BCD PPL runner/linter, backup tool, and MCP server — no Connectivity Kit required"
 readme = "README.md"

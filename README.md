@@ -1,7 +1,7 @@
 # hpprime — HP Prime G2 USB HID CLI & MCP Server
 
 [![CI](https://github.com/OmegaDraquex/hp-prime-g2-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/OmegaDraquex/hp-prime-g2-cli/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/hpprime)](https://pypi.org/project/hpprime/)
+[![PyPI](https://img.shields.io/pypi/v/hp-prime-g2-cli)](https://pypi.org/project/hp-prime-g2-cli/)
 [![Release](https://img.shields.io/github/v/release/OmegaDraquex/hp-prime-g2-cli)](https://github.com/OmegaDraquex/hp-prime-g2-cli/releases)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12%20%7C%203.13-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -42,11 +42,11 @@ Checked 1 file(s): 0 error(s), 0 warning(s).
 ### Recommended (`pipx` / `uvx` / `pip`)
 
 ```bash
-pipx install hpprime
+pipx install hp-prime-g2-cli
 # or run without installing:
-uvx hpprime --help
+uvx --from hp-prime-g2-cli hpprime --help
 # or install with pip:
-pip install hpprime
+pip install hp-prime-g2-cli
 ```
 
 ### From Source (Development / Optional `[emu]` Extra)
@@ -205,7 +205,7 @@ Add to your MCP client configuration:
 }
 ```
 
-*(Or use `"command": "uvx", "args": ["hpprime", "mcp"]` to run without a global install.)*
+*(Or use `"command": "uvx", "args": ["--from", "hp-prime-g2-cli", "hpprime", "mcp"]` to run without a global install.)*
 
 ---
 
@@ -347,3 +347,5 @@ python -m unittest discover -s tests -v
 ## License
 
 MIT — see [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+*Unofficial community project — not affiliated with, endorsed by, or supported by HP Inc. HP and HP Prime are trademarks of HP Inc.*
