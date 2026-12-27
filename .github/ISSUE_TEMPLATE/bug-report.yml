@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a bug in hpprime CLI, library, PPL linter/interpreter, or MCP server.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: OS, Python Version & hpprime Version
+      placeholder: e.g., Linux (Ubuntu 24.04), Python 3.12, hpprime 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: Command Run
+      placeholder: e.g., hpprime send myprog.ppl --lint --verify --json
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Output / JSON / Traceback
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true

@@ -1,0 +1,59 @@
+name: Firmware & OS Compatibility Report
+description: Report test results for an HP Prime G2 firmware build or OS (Windows, Linux, macOS).
+title: "[Hardware Report] "
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping test `hpprime` on additional HP Prime G2 firmware builds and operating systems!
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: HP Prime G2 Firmware Version & Build Number
+      description: Found via `hpprime info` or Help → Tree → About HP Prime.
+      placeholder: e.g., V2.060.650, build 15751
+    validations:
+      required: true
+  - type: checkboxes
+    id: commands
+    attributes:
+      label: Commands Tested
+      description: Check all commands you tested against physical hardware.
+      options:
+        - label: "`hpprime doctor`"
+        - label: "`hpprime info`"
+        - label: "`hpprime list`"
+        - label: "`hpprime send --verify`"
+        - label: "`hpprime pull`"
+        - label: "`hpprime delete`"
+        - label: "`hpprime eval`"
+        - label: "`hpprime screen --text`"
+        - label: "`hpprime backup` / `restore`"
+        - label: "`hpprime mcp`"
+  - type: textarea
+    id: outputs
+    attributes:
+      label: Output of `hpprime doctor --json` and `hpprime info --json`
+      description: Feel free to redact your serial number and device ID before posting.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes & USB Permissions
+      description: Any quirks, Linux `udev` rule details, macOS Input Monitoring notes, or failures encountered.

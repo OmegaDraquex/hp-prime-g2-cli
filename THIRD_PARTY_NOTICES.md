@@ -20,7 +20,6 @@ Files and components adapted from `JordiRigau/hp-prime-kit`:
 - `hpprime/lint.py` (G2/emulator static rules adapted from `hpkit/lint.py`)
 - `hpprime/protocol.py` (legacy `0xFC`/`0xEC` screen and key framing adapted from `hpkit/usb.py`)
 - `hpprime/templates/code.hpprgm` and `hpprime/templates/app/*` (from `templates/`)
-- `tools/test_ppl_syntax.py` (G2/emulator-verified PPL compiler and runtime rules)
 - `docs/HP_PRIME_PPL_AGENT_GUIDE.md` and `docs/protocol.md` (G2/emulator-verified platform facts)
 
 ```text

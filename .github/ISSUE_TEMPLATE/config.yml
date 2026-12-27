@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: USB HID Protocol V3 Specification
+    url: https://github.com/OmegaDraquex/hp-prime-g2-cli/blob/main/docs/protocol.md
+    about: Read the reverse-engineered HP Prime G2 USB HID Protocol V3 and legacy remote wire format.

@@ -5,18 +5,32 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hpprime"
 version = "0.1.0"
-description = "CLI tool for communicating with the HP Prime G2 graphing calculator over USB HID"
+description = "Cross-platform HP Prime G2 USB HID Protocol V3 CLI, 12-digit BCD PPL runner/linter, backup tool, and MCP server — no Connectivity Kit required"
 readme = "README.md"
+authors = [{ name = "OmegaDraquex" }]
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 requires-python = ">=3.10"
+keywords = [
+    "hp-prime",
+    "hp-prime-g2",
+    "ppl",
+    "usb-hid",
+    "hidapi",
+    "calculator",
+    "mcp",
+    "cli",
+]
 classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Mathematics",
     "Topic :: Utilities",
 ]
 dependencies = [
@@ -27,6 +41,8 @@ dependencies = [
 [project.urls]
 Homepage = "https://github.com/OmegaDraquex/hp-prime-g2-cli"
 Repository = "https://github.com/OmegaDraquex/hp-prime-g2-cli"
+Documentation = "https://github.com/OmegaDraquex/hp-prime-g2-cli/blob/main/README.md"
+Changelog = "https://github.com/OmegaDraquex/hp-prime-g2-cli/releases"
 Issues = "https://github.com/OmegaDraquex/hp-prime-g2-cli/issues"
 
 [project.optional-dependencies]
