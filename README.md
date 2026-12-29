@@ -8,6 +8,8 @@
 
 Cross-platform CLI, Python library, 12-digit BCD PPL runner/linter, and zero-dependency **stdio MCP server** for the **HP Prime G2** (`VID=0x03F0`, `PID=0x2441`) over **USB HID Protocol V3**—no **HP Connectivity Kit** required.
 
+<p align="center"><img src="docs/demo.webp" alt="hpprime CLI check, lint, and 12-digit BCD runner terminal demo" width="720" /></p>
+
 Works on **Windows, Linux, and macOS** via `hidapi` for USB transfers, and runs completely offline (without `hidapi`) for linting, local 12-digit BCD execution, binary container tooling, and RGB565 screen diffing.
 
 ---
